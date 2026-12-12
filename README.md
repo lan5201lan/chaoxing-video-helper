@@ -73,7 +73,7 @@ pip install rapidocr_onnxruntime opencv-python pillow numpy
 python main.py
 ```
 
-或直接双击 `一键启动.bat`（Windows）。
+或直接双击 `学习通刷课.bat`（Windows，等价于 `一键启动.bat`，两个都能用）。
 
 按 `Ctrl+C` 可随时中断，进度已保存，下次会从断点继续。
 
@@ -96,7 +96,8 @@ python main.py
 | `main.py` | 主流程状态机 |
 | `adb_utils.py` | ADB / 截图 / OCR / 点击等底层工具 |
 | `config.py` | 所有可调参数 |
-| `一键启动.bat` | Windows 一键启动脚本 |
+| `一键启动.bat` | Windows 一键启动脚本（本体，含环境检测与错误提示） |
+| `学习通刷课.bat` | 双击入口，转调 `一键启动.bat`（放在桌面上用更方便） |
 | `progress.txt` | 刷课进度记录（断点续刷） |
 
 ## 已知问题
