@@ -10,22 +10,55 @@ import sys
 # ADB 可执行文件路径
 # 优先用同目录/上级目录下的 adb.exe（便携式分发）；找不到则尝试系统 PATH 里的 adb
 def _find_adb():
+    # 0. 环境变量优先
+    env = os.environ.get("ADB_PATH")
+    if env and os.path.exists(env):
+        return env
     # 1. 脚本同目录
-    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adb.exe")
+    here = os.path.dirname(os.path.abspath(__file__))
+    local = os.path.join(here, "adb.exe")
     if os.path.exists(local):
         return local
+    # 1.1 同目录 adb_path.txt（里面写一行 adb 完整路径即可）
+    cfg = os.path.join(here, "adb_path.txt")
+    if os.path.exists(cfg):
+        try:
+            with open(cfg, "r", encoding="utf-8") as f:
+                p = f.read().strip()
+            if p and os.path.exists(p):
+                return p
+        except Exception:
+            pass
     # 2. 上级 tools/platform-tools
-    up = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                      "tools", "platform-tools", "adb.exe")
+    up = os.path.join(os.path.dirname(here), "tools", "platform-tools", "adb.exe")
     if os.path.exists(up):
         return up
     # 3. 打包进 exe 时（PyInstaller），adb 在资源目录
     if getattr(sys, "frozen", False):
-        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+        base = getattr(sys, "_MEIPASS", here)
         bundled = os.path.join(base, "adb.exe")
         if os.path.exists(bundled):
             return bundled
-    # 4. 兜底用系统 PATH 的 adb
+    # 4. 常见模拟器 / 手机助手自带的 adb
+    import glob
+    patterns = [
+        r"D:\app\MuMuPlayer\nx_main\adb.exe",
+        r"D:\app\vivo\pcsuite\adb\adb.exe",
+        r"D:\app\vivo\pcsuite\adb_41\adb.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
+        os.path.expandvars(r"%USERPROFILE%\AppData\Local\Android\Sdk\platform-tools\adb.exe"),
+        r"C:\Program Files\Nox\bin\adb.exe",
+        r"D:\Program Files\Nox\bin\adb.exe",
+        r"C:\Program Files\BlueStacks_nxt\HD-Adb.exe",
+    ]
+    for p in patterns:
+        if os.path.exists(p):
+            return p
+    for pat in (r"D:\app\*\adb.exe", r"D:\app\*\*\adb.exe",
+                r"C:\Program Files\*\adb.exe", r"C:\adb\adb.exe"):
+        for p in glob.glob(pat):
+            return p
+    # 5. 兜底用系统 PATH 的 adb
     return "adb"
 
 ADB_PATH = _find_adb()
@@ -103,3 +136,60 @@ MAX_OPTIONS = 4
 
 # 完成某章节后，标记"已完成"用的关键词（用于跳过已完成的）
 DONE_MARK_KEYWORDS = ["已完成", "已看完", "√"]
+
+
+# ============================================================
+# 新增：按「任务点颜色」驱动的刷课配置（实测于 1080x2400 / vivo V2162A）
+# ============================================================
+
+# ---- 章节列表左侧圆点颜色判定（HSV）----
+# 实测：橙点 H=16 S=181 V=255  绿点 H=77 S=246 V=208  灰点无任何高饱和像素
+DOT_SAT_MIN = 60          # 饱和度下限
+DOT_VAL_MIN = 80          # 明度下限
+DOT_MIN_PIXELS = 300      # 区域内彩色像素数超过此值才判定为「有彩色圆点」
+DOT_ORANGE_H = (8, 28)    # 橙色色相区间 → 有未完成任务点，要做
+DOT_GREEN_H = (60, 95)    # 绿色色相区间 → 已完成，跳过
+
+# 圆点所在列的横向范围（相对屏幕宽度）
+DOT_ROI_X_RATIO = (0.05, 0.125)
+# 采样区域的垂直半高（相对屏幕高度）
+DOT_ROI_HALF_H_RATIO = 0.015
+
+# ---- 章节编号正则（同时支持 1.1 和 1.1.1）----
+SECTION_NUM_RE = r"^\d+(?:\.\d+)+$"
+
+# ---- 详情页任务点状态标签（控件树里读到的文字）----
+TASK_LABEL_UNDONE = "任务点"
+TASK_LABEL_DONE = "任务点已完成"
+
+# ---- 课件类任务点的文件名后缀 ----
+DOC_EXTS = (".pptx", ".ppt", ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".txt")
+
+# ---- 绝对不碰的任务点（做题一律跳过）----
+SKIP_TASK_KEYWORDS = ("测验", "作业", "考试", "讨论", "问卷", "投票", "互评", "测验题")
+
+# 课件打开后停留多少秒再退出
+DOC_STAY_SECONDS = 10
+# 课件等待加载的时间
+DOC_LOAD_SECONDS = 4
+
+# ---- 播放器（横屏）坐标，按横屏宽高比例 ----
+PLAYER_BACK_RATIO = (0.079, 0.140)       # 左上返回箭头
+PLAYER_SPEED_BTN_RATIO = (0.945, 0.928)  # 右下角"倍速"
+# 倍速菜单各项中心点（点击"倍速"后从右侧弹出）
+SPEED_MENU_RATIO = {
+    "0.75x": (0.839, 0.160),
+    "正常": (0.839, 0.330),
+    "1.25x": (0.839, 0.498),
+    "1.5x": (0.839, 0.670),
+    "2x": (0.839, 0.837),
+}
+TARGET_SPEED = "2x"          # 首选倍速
+FALLBACK_SPEED = "正常"       # 2 倍速导致任务点没完成时降回这个
+
+# 视频结尾判定：剩余多少秒内算播完
+VIDEO_END_MARGIN = 3
+# 播放过程中每隔多少秒检查一次
+VIDEO_POLL_INTERVAL = 20
+# 视频最多等待时长（秒），防止卡死无穷等；1:40:50 的课 2 倍速约需 3030 秒
+VIDEO_MAX_WAIT = 9000

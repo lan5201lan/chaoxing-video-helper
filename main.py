@@ -1,23 +1,31 @@
 # -*- coding: utf-8 -*-
 """
-刷课自动化 - 主脚本
-学习通(超星) 视频任务点自动刷课
+学习通(超星) 自动刷课 - 按任务点驱动
 
-流程:
-1. 停在章节列表页（竖屏）
-2. 循环: 找章节 -> 进入 -> 点播放键 -> 处理答题弹窗 -> 等视频播完 -> 退出 -> 处理退出弹窗 -> 回列表
+规则（按用户要求）：
+1. 章节列表里**只做橙点章节**：橙点=有未完成任务点，绿点=已完成，灰点=没有任务点
+2. 进入章节后逐个处理未完成任务点：
+   - 视频：点播放 -> 尝试切 2 倍速 -> 看到结尾 -> 返回
+   - 课件(PPT/PDF/Word)：点开 -> 停留 10 秒 -> 返回
+   - 测验/作业/讨论：**绝对不做题**，一律跳过
+3. 视频若因 2 倍速导致任务点没变绿，自动用 1 倍速重播一次
+
+判定依据全部来自实测（vivo V2162A / 1080x2400）：
+   橙点 H=16 S=181 V=255，绿点 H=77 S=246 V=208，灰点无高饱和像素
 """
 import os
+import re
 import sys
 import time
 
-# 强制 UTF-8 输出，避免 Windows GBK 控制台对 emoji/中文报错（配合 bat 的 chcp 65001）
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import cv2
 
 import adb_utils as adb
 import config
@@ -28,213 +36,410 @@ def log(msg):
 
 
 # ---------------------------------------------------------------
-# 页面导航
+# 进度记录
 # ---------------------------------------------------------------
 
-def get_orientation():
-    """获取当前屏幕方向（基于截图实际尺寸）"""
-    return adb.get_orientation()
-
-
-def click_back():
-    """点击左上角返回按钮（根据实际屏幕方向选择坐标）"""
-    orient = get_orientation()
-    w, h = adb.get_screen_size()
-    if orient == "landscape":
-        # 横屏 2400x1080，返回键实测 (195,165)
-        x = int(w * config.BACK_ICON_LANDSCAPE["x_ratio"])
-        y = int(h * config.BACK_ICON_LANDSCAPE["y_ratio"])
-    else:
-        x = int(w * config.BACK_ICON_PORTRAIT["x_ratio"])
-        y = int(h * config.BACK_ICON_PORTRAIT["y_ratio"])
-    log(f"  点击返回 @({x},{y}) [{orient}]")
-    adb.tap(x, y)
-    time.sleep(2.5)
-
-
-def click_play_button():
-    """点击视频播放键（竖屏详情页中央）"""
-    w, h = adb.get_screen_size()
-    x = int(w * config.PLAY_BUTTON_PORTRAIT["x_ratio"])
-    y = int(h * config.PLAY_BUTTON_PORTRAIT["y_ratio"])
-    log(f"  点击播放键 @({x},{y})")
-    adb.tap(x, y)
-    time.sleep(4.0)
-
-
-def scroll_down():
-    """向下滚动章节列表"""
-    w, h = adb.get_screen_size()
-    x = w // 2
-    y1 = int(h * 0.75)
-    y2 = int(h * 0.25)
-    adb.swipe(x, y1, x, y2, duration=600)
-    time.sleep(1.5)
-
-
 def load_progress():
-    """从文件加载已刷章节编号"""
     if os.path.exists(config.PROGRESS_FILE):
         with open(config.PROGRESS_FILE, "r", encoding="utf-8") as f:
             return set(line.strip() for line in f if line.strip())
     return set()
 
 
-def save_progress(done_sections):
-    """保存已刷章节编号到文件"""
+def save_progress(done):
     with open(config.PROGRESS_FILE, "w", encoding="utf-8") as f:
-        for num in sorted(done_sections):
+        for num in sorted(done):
             f.write(num + "\n")
 
 
-def find_min_section(ocr_results, skip=None):
-    """
-    在章节列表中找编号最小且未刷的章节
-    返回 (cx, cy, 编号字符串) 或 None
-    按编号排序，选最小的未刷编号（避免 OCR 乱序导致跳节）
-    """
-    import re
-    if skip is None:
-        skip = set()
-    sections = []
-    for (text, conf, cx, cy) in ocr_results:
-        t = text.strip()
-        m = re.match(r"^(\d+\.\d+\.\d+)", t)
-        if m:
-            num = m.group(1)
-            if num not in skip:
-                sections.append((num, cx, cy))
-    if not sections:
-        return None
-    # 按编号排序（转成 tuple 比较，如 2.1.1 -> (2,1,1)）
-    sections.sort(key=lambda s: tuple(int(x) for x in s[0].split(".")))
-    num, cx, cy = sections[0]
-    return (cx, cy, num)
+def sec_key(num):
+    return tuple(int(x) for x in num.split("."))
 
 
-def is_section_list(ocr_results):
-    """
-    判断当前是否在「章节列表页」
-    特征：出现 2 个及以上的章节编号（如 2.1.1、2.1.2...）
-    """
-    import re
-    nums = [t[0].strip() for t in ocr_results
-            if re.match(r"^\d+\.\d+\.\d+", t[0].strip())]
-    return len(nums) >= 2
+# ---------------------------------------------------------------
+# 章节列表
+# ---------------------------------------------------------------
+
+def is_list_page(nodes):
+    """出现 2 个以上章节编号，判定为章节列表页"""
+    cnt = sum(1 for n in nodes if re.fullmatch(config.SECTION_NUM_RE, n["text"]))
+    return cnt >= 2
 
 
-def back_to_list():
-    """
-    从视频/详情页返回到章节列表页
-    循环点返回，直到 OCR 识别到多个章节编号（说明回到列表）
-    """
-    for i in range(5):
-        click_back()
-        time.sleep(1.5)
-        handle_exit_popup()
-        img = adb.screenshot_to_cv()
-        ocr = adb.ocr_image(img)
-        if is_section_list(ocr):
-            log("  已回到章节列表页")
-            return True
-        orient = get_orientation()
-        if orient == "landscape":
-            log("  仍在横屏，继续返回...")
+def scan_sections(img, nodes):
+    """扫描当前屏可见的章节，附带圆点颜色"""
+    secs = []
+    for n in nodes:
+        if not re.fullmatch(config.SECTION_NUM_RE, n["text"]):
             continue
-    log("  ⚠ 多次返回仍未确认回到列表")
+        color = adb.sample_dot_color(img, n["cy"])
+        secs.append({"num": n["text"], "cx": n["cx"], "cy": n["cy"], "color": color})
+    secs.sort(key=lambda s: s["cy"])
+    return secs
+
+
+def pick_target(secs, done):
+    """挑一个橙点且尚未刷过的章节，优先编号小的"""
+    cands = [s for s in secs if s["color"] == "orange" and s["num"] not in done]
+    if not cands:
+        return None
+    cands.sort(key=lambda s: sec_key(s["num"]))
+    return cands[0]
+
+
+def scroll_list():
+    """向下滚动章节列表"""
+    w, h = adb.screen_wh()
+    adb.swipe(w // 2, int(h * 0.78), w // 2, int(h * 0.30), duration=600)
+    time.sleep(1.8)
+
+
+def back_to_list(max_try=6):
+    """一路返回，直到回到章节列表页"""
+    for _ in range(max_try):
+        nodes = adb.ui_nodes()
+        if is_list_page(nodes):
+            return True
+        log("  返回上一层...")
+        adb.key_back()
+        time.sleep(2.0)
     return False
 
 
 # ---------------------------------------------------------------
-# 视频等待与弹窗处理
+# 详情页：任务点识别
 # ---------------------------------------------------------------
 
-def _read_progress(ocr):
+def classify_task(nodes, label):
     """
-    从 OCR 结果读取视频进度 (当前秒, 总秒) 或 None
-    时间格式如 "22:36" "25:26"
+    判断某个未完成任务点（label）下面是什么类型
+    返回 ('video'|'doc'|'skip'|'unknown', 目标节点)
     """
-    times = []
-    for t, conf, cx, cy in ocr:
-        t = t.strip()
-        if ":" in t and len(t) <= 6:
-            parts = t.split(":")
-            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-                times.append((int(parts[0]) * 60 + int(parts[1]), cx, cy))
-    if len(times) < 2:
-        return None
-    # 当前时间在左，总时长在右（横屏），按 x 坐标排序
-    times.sort(key=lambda x: x[1])
-    cur = times[0][0]
-    total = times[-1][0]
+    below = [n for n in nodes if n["y0"] > label["y1"]]
+    limit_y = label["y1"] + 1500
+    for n in below:
+        if n["cls"] == "TextView" and n["text"] in (
+                config.TASK_LABEL_UNDONE, config.TASK_LABEL_DONE):
+            if n["y0"] < limit_y:
+                limit_y = n["y0"]
+            break
+    area = [n for n in below if n["y0"] < limit_y]
+
+    for n in area:
+        if n["cls"] == "Button" and "播放" in n["text"]:
+            return "video", n
+    for n in area:
+        t = (n["text"] or "").lower()
+        if t and t.endswith(tuple(e.lower() for e in config.DOC_EXTS)):
+            return "doc", n
+    for n in area:
+        if any(k in (n["text"] or "") for k in config.SKIP_TASK_KEYWORDS):
+            return "skip", n
+    return "unknown", None
+
+
+def find_undone(nodes):
+    """找出所有「未完成」任务点的标签节点"""
+    return [n for n in nodes
+            if n["cls"] == "TextView" and n["text"] == config.TASK_LABEL_UNDONE]
+
+
+# ---------------------------------------------------------------
+# 播放器：倍速 + 等待播完
+# ---------------------------------------------------------------
+
+def controls_visible(img):
+    """
+    判断播放器控件是否显示。
+    只盯左下角时间文字那一小块，阈值调高，避免被视频画面里的白色内容骗到。
+    """
+    if img is None:
+        return False
+    h, w = img.shape[:2]
+    roi = img[int(h * 0.875):int(h * 0.935), int(w * 0.065):int(w * 0.115)]
+    if roi.size == 0:
+        return False
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    return int((gray > 200).sum()) > 150
+
+
+def wake_controls(max_try=4):
+    """点画面把控件唤出来，直到左下角真的出现时间文字"""
+    for _ in range(max_try):
+        if controls_visible(adb.screenshot_to_cv()):
+            return True
+        adb.tap_ratio(0.5, 0.35)
+        time.sleep(1.2)
+    return controls_visible(adb.screenshot_to_cv())
+
+
+def set_speed(name):
+    """
+    切换倍速。
+    实测：必须先点一下画面让控件「激活」，才能点中右下角的倍速按钮；
+    直接点倍速按钮是没反应的。
+    """
+    if name not in config.SPEED_MENU_RATIO:
+        return False
+    for _ in range(3):
+        adb.tap_ratio(0.5, 0.35)
+        time.sleep(0.9)
+        if controls_visible(adb.screenshot_to_cv()):
+            break
+    log(f"  尝试切换到 {name}")
+    adb.tap_ratio(*config.PLAYER_SPEED_BTN_RATIO)
+    time.sleep(1.6)
+    adb.tap_ratio(*config.SPEED_MENU_RATIO[name])
+    time.sleep(1.5)
+    return True
+
+
+def _ocr_progress(img):
+    """
+    对一张横屏截图读进度：左侧=当前时间，右侧=总时长。
+    小图 OCR 容易认错（1 被认成 T），所以放大 2 倍再识别。
+    """
+    h, w = img.shape[:2]
+    left = img[int(h * 0.82):h, 0:int(w * 0.22)]
+    right = img[int(h * 0.82):h, int(w * 0.80):w]
+    cur = total = None
+    for crop, is_left in ((left, True), (right, False)):
+        if crop.size == 0:
+            continue
+        big = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        clocks = adb.read_clock([t[0] for t in adb.ocr_image(big)])
+        if not clocks:
+            continue
+        val = max(c[0] for c in clocks)
+        if is_left:
+            cur = val
+        else:
+            total = val
     return cur, total
 
 
-def wait_video(initial_landscape=True):
+def read_progress(retry=4):
     """
-    等待视频播放完成，期间持续检测答题弹窗
-    判定策略（可靠优先）：
-    1. 检测答题弹窗 -> 处理
-    2. 周期性触碰屏幕唤醒进度条，读时间戳判断是否走满
-    3. 读不到时间戳时，周期轻触屏幕唤醒进度条
+    读播放器时间。读不到就点一下画面把控件唤出来再读。
+    播放器的控件会自动隐藏，所以必须带重试。
     """
-    log("  等待视频播放，检测弹窗...")
-    last_tap = 0  # 上次触碰屏幕的时间（用于唤醒进度条）
-
-    while True:
+    for _ in range(retry):
         img = adb.screenshot_to_cv()
-        ocr = adb.ocr_image(img)
+        if img is None:
+            time.sleep(1)
+            continue
+        cur, total = _ocr_progress(img)
+        if cur is not None:
+            return cur, total
+        adb.tap_ratio(0.5, 0.35)
+        time.sleep(1.3)
+    return None, None
 
-        # 1. 检测答题弹窗
-        qtype = adb.detect_quiz_popup(ocr)
-        if qtype is not None:
-            log(f"  💡 检测到答题弹窗（{qtype}），处理中...")
-            adb.handle_quiz(ocr)
+
+def handle_quiz_and_decide(ocr):
+    """
+    检测到答题弹窗时：**不做题**。
+    只尝试关闭，关不掉就返回 False 表示放弃这个视频。
+    """
+    qtype = adb.detect_quiz_popup(ocr)
+    if qtype is None:
+        return True
+    log(f"  ⚠ 出现答题弹窗（{qtype}），按要求不做题，尝试关闭")
+    for t, conf, cx, cy in ocr:
+        if t.strip() in ("关闭", "×", "X", "跳过", "不用了"):
+            adb.tap(cx, cy)
+            time.sleep(1.5)
+            break
+    return False
+
+
+def wait_video_done():
+    """等视频播完，返回 True 表示正常结束"""
+    start = time.time()
+    log("  等待视频播放完成...")
+    while time.time() - start < config.VIDEO_MAX_WAIT:
+        # 播放器自己退出了（变回竖屏）也算播完
+        w, h = adb.screen_wh()
+        if w < h:
+            log("  播放器已自动退出，按播完处理")
+            return True
+
+        img = adb.screenshot_to_cv()
+        if img is not None:
+            ocr = adb.ocr_image(img)
+            if not handle_quiz_and_decide(ocr):
+                return False
+
+        cur, total = read_progress()
+        # 必须同时拿到当前时间和总时长，且总时长大于当前时间，才敢判断
+        if cur is not None and total is not None and total > cur:
+            left = total - cur
+            log(f"  进度 {cur}s/{total}s（剩余 {left}s）")
+            if left <= config.VIDEO_END_MARGIN:
+                log("  ✅ 视频已播到结尾")
+                time.sleep(2)
+                return True
+        else:
+            log(f"  读不到完整进度（cur={cur} total={total}），继续等")
+        time.sleep(config.VIDEO_POLL_INTERVAL)
+    log("  ⚠ 等待超时")
+    return False
+
+
+def exit_player():
+    """退出横屏播放器（先唤出控件，再点左上返回；不行就按返回键兜底）"""
+    wake_controls()
+    adb.tap_ratio(*config.PLAYER_BACK_RATIO)
+    time.sleep(2.5)
+    w, h = adb.screen_wh()
+    if w > h:
+        adb.key_back()
+        time.sleep(2.0)
+
+
+def apply_speed(name):
+    """
+    设置倍速并**实测验证**。
+    进入播放器时视频往往还在缓冲，此时设倍速会被冲掉，所以要反复试
+    并真的测一下「视频推进 / 真实时间」确认生效。
+    """
+    for attempt in range(3):
+        set_speed(name)
+        time.sleep(1.0)
+        before, _total = read_progress()
+        if before is None:
+            time.sleep(2)
+            continue
+        t0 = time.time()
+        time.sleep(9)
+        after, _t2 = read_progress()
+        if after is None:
+            continue
+        rate = (after - before) / max(1.0, time.time() - t0)
+        log(f"  实测倍速 ≈ {rate:.2f}x")
+        if name == config.FALLBACK_SPEED:
+            return rate <= 1.4
+        if rate >= 1.5:
+            return True
+        log("  ⚠ 倍速没吃上，再来一次")
+    return False
+
+
+def play_video(btn, speed=None):
+    """播放一个视频任务点"""
+    speed = speed or config.TARGET_SPEED
+    adb.tap(btn["cx"], btn["cy"])
+    time.sleep(3.5)
+
+    for _ in range(10):
+        w, h = adb.screen_wh()
+        if w > h:
+            break
+        time.sleep(1.5)
+    else:
+        log("  ⚠ 没能进入横屏播放")
+        return False
+
+    log("  已进入播放器，等视频真正开始播放...")
+    for _ in range(24):
+        cur, total = read_progress()
+        if cur is not None and total:
+            log(f"  视频已开始：{cur}s/{total}s")
+            break
+        time.sleep(1.5)
+
+    apply_speed(speed)
+    ok = wait_video_done()
+    exit_player()
+    return ok
+
+
+def open_doc(node):
+    """打开课件停留一会儿再退出"""
+    adb.tap(node["cx"], node["cy"])
+    log(f"  打开课件，停留 {config.DOC_STAY_SECONDS}s")
+    time.sleep(config.DOC_LOAD_SECONDS)
+    time.sleep(config.DOC_STAY_SECONDS)
+    adb.key_back()
+    time.sleep(2.5)
+
+
+# ---------------------------------------------------------------
+# 章节处理
+# ---------------------------------------------------------------
+
+def process_chapter(num, done_set):
+    """处理一个章节：把里面所有未完成任务点做完"""
+    failed = {}
+    scroll_tries = 0
+
+    for _round in range(60):
+        nodes = adb.ui_nodes()
+        if not nodes:
             time.sleep(1.5)
             continue
 
-        # 2. 读进度条时间戳，判断是否走满
-        progress = _read_progress(ocr)
-        if progress is not None:
-            cur, total = progress
-            if total > 0:
-                ratio = cur / total
-                if ratio >= 0.97:
-                    log(f"  进度 {cur}s/{total}s = {ratio:.0%}，接近播完，确认...")
-                    time.sleep(4.0)
-                    img2 = adb.screenshot_to_cv()
-                    ocr2 = adb.ocr_image(img2)
-                    p2 = _read_progress(ocr2)
-                    if p2 is None or (p2[1] > 0 and p2[0] / p2[1] >= 0.95):
-                        log("  ✅ 视频已播完（进度走满）")
-                        return "finished"
-        else:
-            # 读不到时间戳：进度条可能隐藏了，周期性轻触唤醒
-            now = time.time()
-            if now - last_tap > 8:
-                w, h = adb.get_screen_size()
-                adb.tap(int(w * 0.5), int(h * 0.5))
-                last_tap = now
-                time.sleep(1.0)
+        undone = find_undone(nodes)
+        if not undone:
+            if scroll_tries < 3:
+                scroll_tries += 1
+                log("  当前屏看不到未完成任务点，向下找...")
+                scroll_list()
                 continue
-
-        time.sleep(config.POLL_INTERVAL)
-
-
-def handle_exit_popup():
-    """
-    点返回退出视频后，可能弹出答题弹窗
-    循环处理直到没有弹窗
-    """
-    for _ in range(10):
-        img = adb.screenshot_to_cv()
-        ocr = adb.ocr_image(img)
-        qtype = adb.detect_quiz_popup(ocr)
-        if qtype is None:
+            log("  ✅ 本章任务点全部完成")
             return True
-        log(f"  退出时弹出答题弹窗（{qtype}），处理中...")
-        adb.handle_quiz(ocr)
-        time.sleep(1.5)
+
+        scroll_tries = 0
+        label = undone[0]
+        kind, target = classify_task(nodes, label)
+        key = (kind, label["cy"] // 30)
+
+        if kind == "skip":
+            log("  ⏭ 测验/作业类任务点，按要求不做题，跳过")
+            failed[key] = 99
+            continue
+        if kind == "unknown":
+            log("  ⚠ 认不出任务点类型，跳过")
+            failed[key] = failed.get(key, 0) + 1
+            if failed[key] >= 2:
+                return False
+            time.sleep(1)
+            continue
+
+        attempt = failed.get(key, 0)
+        if attempt >= 3:
+            log("  ⚠ 该任务点多次处理无效，跳过")
+            continue
+
+        if kind == "video":
+            log(f"  ▶ 处理视频任务点（第 {attempt + 1} 次尝试）")
+            speed = config.TARGET_SPEED if attempt == 0 else config.FALLBACK_SPEED
+            play_video(target, speed)
+            time.sleep(2.5)
+            after = adb.ui_nodes()
+            still = [n for n in find_undone(after) if abs(n["cy"] - label["cy"]) < 220]
+            if still and attempt == 0:
+                log(f"  ⚠ {speed} 播完仍显示未完成，改用 {config.FALLBACK_SPEED} 重播")
+                failed[key] = 1
+            elif still:
+                log("  ⚠ 原速重播后仍未完成，跳过")
+                failed[key] = 3
+            else:
+                log("  ✅ 任务点已完成")
+                failed.pop(key, None)
+        elif kind == "doc":
+            open_doc(target)
+            after = adb.ui_nodes()
+            still = [n for n in find_undone(after) if abs(n["cy"] - label["cy"]) < 220]
+            if still:
+                log("  ⚠ 课件看完仍显示未完成，跳过")
+                failed[key] = 3
+            else:
+                log("  ✅ 课件任务点已完成")
+
+        time.sleep(1.2)
+
+    log("  ⚠ 本章处理轮数用尽")
     return False
 
 
@@ -243,118 +448,84 @@ def handle_exit_popup():
 # ---------------------------------------------------------------
 
 def main():
-    log("=" * 50)
-    log("学习通视频刷课自动化 启动")
-    log("=" * 50)
+    log("=" * 54)
+    log("学习通 自动刷课（只做橙点任务点，绝不做题）")
+    log("=" * 54)
 
     devices = adb.get_devices()
     if not devices:
-        log("未检测到设备，尝试自动连接安卓模拟器...")
+        log("未检测到设备，尝试连接模拟器...")
         ser = adb.auto_connect_emulator()
         if not ser:
-            log("❌ 未检测到设备或模拟器！")
-            log("   请先启动安卓模拟器（雷电/MuMu/夜神等）并安装学习通App，")
-            log("   或者连接已开启 USB 调试的安卓手机。")
+            log("❌ 没有可用设备，请连接手机并开启 USB 调试")
             sys.exit(1)
         devices = [ser]
     log(f"✅ 设备: {devices[0]}")
-
-    w, h = adb.get_resolution()
-    log(f"📐 分辨率: {w}x{h}")
+    log(f"📐 分辨率: {adb.get_resolution()}")
 
     log("初始化 OCR（首次会下载模型）...")
     adb.get_reader()
     log("✅ OCR 就绪")
 
-    log("-" * 50)
-    log("请确保手机停在【章节列表页】（竖屏）")
-    log("脚本将自动循环，Ctrl+C 中断")
-    log("-" * 50)
-    time.sleep(3)
+    log("-" * 54)
+    log("请确保手机停在【章节列表页】，脚本会自动接管")
+    log("-" * 54)
+    time.sleep(2)
 
-    section_count = 0
-    scroll_miss = 0
-    done_sections = load_progress()  # 从文件加载已刷章节
-    if done_sections:
-        log(f"  已加载历史进度 {len(done_sections)} 节: {sorted(done_sections)}")
+    done = load_progress()
+    if done:
+        log(f"已加载历史进度 {len(done)} 节: {sorted(done)}")
+
+    chapter_count = 0
+    idle_rounds = 0
 
     try:
-        # 启动时检测：如果已经在横屏播放状态，先处理完当前这节
-        init_orient = get_orientation()
-        if init_orient == "landscape":
-            log("  检测到已在横屏（可能在播放），先接管当前节...")
-            wait_video()
-            back_to_list()
-            time.sleep(2.0)
-
         while True:
-            # 1. 确保在章节列表页（竖屏）
+            nodes = adb.ui_nodes()
+            if not is_list_page(nodes):
+                log("当前不在章节列表页，正在返回...")
+                if not back_to_list():
+                    log("⚠ 无法回到列表页，请手动切到章节列表")
+                    time.sleep(6)
+                continue
+
             img = adb.screenshot_to_cv()
-            ocr = adb.ocr_image(img)
+            secs = scan_sections(img, nodes)
+            orange = [s for s in secs if s["color"] == "orange"]
+            green = [s for s in secs if s["color"] == "green"]
+            log(f"本屏章节 {len(secs)} 个：橙 {len(orange)} 绿 {len(green)}")
 
-            # 如果不在列表页（可能卡在详情页/横屏），先返回
-            if not is_section_list(ocr):
-                if get_orientation() == "landscape":
-                    log("  当前在横屏，返回...")
-                    click_back()
-                    handle_exit_popup()
-                    continue
-                else:
-                    log("  当前不在章节列表，返回...")
-                    click_back()
-                    time.sleep(1.5)
-                    continue
-
-            # 2. 找编号最小且未刷的章节
-            pos = find_min_section(ocr, skip=done_sections)
-            if pos is None:
-                log("  未找到未刷章节，向下滚动...")
-                scroll_down()
-                scroll_miss += 1
-                if scroll_miss > 15:
-                    log("⚠ 连续滚动多次未找到新章节，可能已全部完成")
-                    log("  当前进度:", sorted(done_sections))
-                    scroll_miss = 0
-                continue
-
-            cx, cy, num = pos
-            scroll_miss = 0
-            log(f"  进入章节 {num} @({int(cx)},{int(cy)})")
-            adb.tap(cx, cy)
-            time.sleep(3.0)
-
-            # 3. 点击播放键（重试直到进入横屏）
-            for attempt in range(3):
-                click_play_button()
-                orient = get_orientation()
-                if orient == "landscape":
-                    log("  ✅ 已进入横屏播放")
+            target = pick_target(secs, done)
+            if not target:
+                idle_rounds += 1
+                if idle_rounds > 8:
+                    log("🎉 连滚 8 屏都没有橙点章节，应该全部刷完了")
                     break
-                else:
-                    log(f"  ⚠ 第{attempt+1}次未进入横屏，重试...")
-                    time.sleep(2.0)
-            else:
-                log("  ❌ 多次尝试仍未进入播放，跳过本节返回列表")
-                back_to_list()
+                log("本屏没有待做章节，向下滚动...")
+                scroll_list()
                 continue
 
-            # 4. 等待视频播完（期间处理弹窗）
-            wait_video()
+            idle_rounds = 0
+            log(f"➡ 进入章节 {target['num']}（橙点）")
+            adb.tap(target["cx"], target["cy"])
+            time.sleep(3.5)
 
-            # 5. 返回章节列表
+            ok = process_chapter(target["num"], done)
             back_to_list()
 
-            # 6. 标记本节已完成并持久化
-            done_sections.add(num)
-            save_progress(done_sections)
-            section_count += 1
-            log(f"🎉 已完成第 {section_count} 节（{num}），累计 {len(done_sections)} 节")
-            time.sleep(2.0)
+            done.add(target["num"])
+            save_progress(done)
+            if ok:
+                chapter_count += 1
+                log(f"🎉 第 {chapter_count} 节完成（{target['num']}），累计 {len(done)} 节")
+            else:
+                log(f"⚠ {target['num']} 未完全做完，先记下避免卡死")
+            time.sleep(2)
 
     except KeyboardInterrupt:
         log("\n⚠ 用户中断")
-        save_progress(done_sections)
-        log(f"本次完成 {section_count} 节，累计 {len(done_sections)} 节")
+        save_progress(done)
+        log(f"本次完成 {chapter_count} 节，累计 {len(done)} 节")
         sys.exit(0)
 
 

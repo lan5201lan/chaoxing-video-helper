@@ -4,9 +4,11 @@
 封装 adb 命令调用、截图、OCR、点击、滚动、方向检测等基础能力
 """
 import os
+import re
 import subprocess
 import time
 import itertools
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import cv2
@@ -327,3 +329,133 @@ def handle_quiz(ocr_results):
 
     print("  ⚠ 所有组合都失败")
     return False
+
+
+# ============================================================
+# 新增：控件树解析 / 圆点颜色采样 / 播放器操作
+# ============================================================
+
+def ui_nodes(retries=2):
+    """
+    导出并解析当前界面的控件树（uiautomator dump）。
+    返回 [dict]，每项含 text / cls / x0 y0 x1 y1 / cx cy / clickable。
+    比 OCR 精确得多，学习通的活动页和详情页都能读到。
+    """
+    local = os.path.join(config.SCREENSHOT_DIR, "ui_dump.xml")
+    os.makedirs(config.SCREENSHOT_DIR, exist_ok=True)
+    for _ in range(retries + 1):
+        out = run_adb("shell", "uiautomator", "dump", "/sdcard/ui_dump.xml", timeout=25)
+        if "dumped" not in (out or "").lower():
+            time.sleep(0.8)
+            continue
+        run_adb("pull", "/sdcard/ui_dump.xml", local, timeout=25)
+        try:
+            tree = ET.parse(local)
+        except Exception:
+            time.sleep(0.8)
+            continue
+        nodes = []
+        for n in tree.getroot().iter("node"):
+            m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", n.get("bounds", ""))
+            if not m:
+                continue
+            x0, y0, x1, y1 = (int(v) for v in m.groups())
+            if x1 <= x0 or y1 <= y0:
+                continue
+            nodes.append({
+                "text": (n.get("text") or n.get("content-desc") or "").strip(),
+                "cls": (n.get("class") or "").split(".")[-1],
+                "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                "cx": (x0 + x1) // 2, "cy": (y0 + y1) // 2,
+                "clickable": n.get("clickable") == "true",
+            })
+        return nodes
+    return []
+
+
+def sample_dot_color(img, cy):
+    """
+    在章节行左侧采样圆点颜色。
+    返回 'orange'（有任务点要做）/ 'green'（已完成）/ 'none'（灰点，无任务点）
+    实测：橙 H=16 S=181 V=255，绿 H=77 S=246 V=208，灰点区域高饱和像素为 0
+    """
+    if img is None:
+        return "none"
+    h, w = img.shape[:2]
+    x0 = int(w * config.DOT_ROI_X_RATIO[0])
+    x1 = int(w * config.DOT_ROI_X_RATIO[1])
+    half = int(h * config.DOT_ROI_HALF_H_RATIO)
+    y0, y1 = max(0, cy - half), min(h, cy + half)
+    patch = img[y0:y1, x0:x1]
+    if patch.size == 0:
+        return "none"
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    mask = (hsv[:, :, 1] > config.DOT_SAT_MIN) & (hsv[:, :, 2] > config.DOT_VAL_MIN)
+    if int(mask.sum()) < config.DOT_MIN_PIXELS:
+        return "none"
+    hue = float(hsv[:, :, 0][mask].mean())
+    lo, hi = config.DOT_ORANGE_H
+    if lo <= hue <= hi:
+        return "orange"
+    lo, hi = config.DOT_GREEN_H
+    if lo <= hue <= hi:
+        return "green"
+    return "other"
+
+
+def screen_wh():
+    """当前屏幕实际宽高（随横竖屏变化），返回 (w, h)"""
+    img = screenshot_to_cv()
+    if img is None:
+        return get_resolution()
+    h, w = img.shape[:2]
+    return w, h
+
+
+def tap_ratio(xr, yr):
+    """按比例点击当前屏幕"""
+    w, h = screen_wh()
+    tap(int(w * xr), int(h * yr))
+
+
+def read_clock(texts):
+    """
+    从一组文本里解析播放时间，支持 mm:ss 和 h:mm:ss。
+    OCR 常把 1 认成 T/I/l/|、把 0 认成 O，这里先做纠错再解析。
+    返回 [(秒数, 原文), ...]
+    """
+    out = []
+    for t in texts:
+        t = (t or "").strip().upper()
+        t = (t.replace("T", "1").replace("I", "1").replace("L", "1")
+              .replace("|", "1").replace("O", "0").replace("B", "8"))
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", t)
+        if not m:
+            continue
+        if m.group(3) is None:
+            sec = int(m.group(1)) * 60 + int(m.group(2))
+        else:
+            sec = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+        if sec >= 0:
+            out.append((sec, t))
+    return out
+
+
+def parse_clock_pairs(ocr_results):
+    """
+    从 OCR 结果里取播放进度 (当前秒, 总秒)。
+    播放器横屏时：左下为当前时间、右下为总时长。
+    返回 (cur, total) 或 None
+    """
+    items = []
+    for (text, conf, cx, cy) in ocr_results:
+        for sec, raw in read_clock([text]):
+            items.append((sec, cx, cy))
+    if len(items) < 2:
+        return None
+    items.sort(key=lambda x: x[1])          # 按 x 坐标：左=当前，右=总
+    cur = items[0][0]
+    total = max(x[0] for x in items)
+    if total <= 0 or cur > total + 5:
+        return None
+    return cur, total
