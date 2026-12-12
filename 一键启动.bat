@@ -1,83 +1,75 @@
-ï»¿@echo off
-chcp 65001 >nul
-title å­¦ä¹ é€šåˆ·è¯¾ - ä¸€é”®å¯åŠ¨
+@echo off
+title Ñ§Ï°Í¨Ë¢¿Î - Ò»¼üÆô¶¯
 color 0A
-
-echo ==============================================
-echo        å­¦ä¹ é€šåˆ·è¯¾è„šæœ¬ - ä¸€é”®å¯åŠ¨
-echo ==============================================
-echo.
-
-rem åˆ‡æ¢åˆ°è„šæœ¬æ‰€åœ¨ç›®å½•
 cd /d "%~dp0"
 
-rem ADB è·¯å¾„ï¼šä¼˜å…ˆç”¨ PATH ä¸­çš„ adbï¼Œæ‰¾ä¸åˆ°å†è¯•ç›¸å¯¹è·¯å¾„
-set "ADB=adb"
-where adb >nul 2>&1
-if errorlevel 1 (
-    if exist "%~dp0..\tools\platform-tools\adb.exe" set "ADB=%~dp0..\tools\platform-tools\adb.exe"
-)
-
-rem Python è·¯å¾„ï¼šä¼˜å…ˆç”¨ PATH ä¸­çš„ python
-set "PY=python"
-where python >nul 2>&1
-if errorlevel 1 (
-    echo [é”™è¯¯] æœªæ‰¾åˆ° Pythonã€‚è¯·å®‰è£… Python å¹¶å‹¾é€‰ "Add python.exe to PATH"ï¼Œ
-    echo         æˆ–æŠŠæœ¬è„šæœ¬çš„ PY æ”¹æˆä½ çš„ python.exe å®Œæ•´è·¯å¾„ã€‚
-    pause
-    exit /b 1
-)
-
-rem æ£€æŸ¥ ADB æ˜¯å¦å¯ç”¨
-"%ADB%" version >nul 2>&1
-if errorlevel 1 (
-    echo [é”™è¯¯] æœªæ‰¾åˆ° ADB å·¥å…·ã€‚è¯·å®‰è£… Android platform-tools å¹¶åŠ å…¥ PATHã€‚
-    pause
-    exit /b 1
-)
-
-echo [1/3] æ£€æŸ¥æ‰‹æœºè¿æ¥...
-"%ADB%" devices
+echo ==============================================
+echo        Ñ§Ï°Í¨Ë¢¿Î½Å±¾ - Ò»¼üÆô¶¯
+echo ==============================================
 echo.
 
-rem å¾ªç¯æ£€æµ‹è®¾å¤‡ç›´åˆ°è¿ä¸Š
-:check_device
-set "DEVICE_OK="
-for /f "skip=1 tokens=2" %%a in ('"%ADB%" devices') do (
-    if "%%a"=="device" set "DEVICE_OK=1"
-)
+rem ---- ÕÒ Python£º±ØĞëÊÇ×°ºÃ cv2 ºÍ rapidocr µÄÄÇÒ»¸ö ----
+rem PATH ÀïµÄ python ¿ÉÄÜÊÇÉÌµêÕ¼Î»³ÌĞò£¬ËùÒÔ°´ÒÑÖªÂ·¾¶Öğ¸öÕÒ
+set "PY="
+if exist "%LOCALAPPDATA%\Pythonin\python.exe" set "PY=%LOCALAPPDATA%\Pythonin\python.exe"
+if not defined PY if exist "%LOCALAPPDATA%\Python\pythoncore-3.14-64\python.exe" set "PY=%LOCALAPPDATA%\Python\pythoncore-3.14-64\python.exe"
+if not defined PY if exist "%~dp0python_path.txt" set /p PY=<"%~dp0python_path.txt"
 
-if not defined DEVICE_OK (
-    echo ==============================================
-    echo   [è­¦å‘Š] æœªæ£€æµ‹åˆ°å·²æˆæƒçš„æ‰‹æœºï¼
-    echo ==============================================
-    echo   è¯·æ£€æŸ¥ï¼š
-    echo   1. æ‰‹æœºæ˜¯å¦ç”¨ USB çº¿è¿æ¥ç”µè„‘
-    echo   2. æ˜¯å¦å·²å¼€å¯ USB è°ƒè¯•å¹¶ç‚¹å‡»"å…è®¸"
-    echo   3. æ‰‹æœºä¸Šæ˜¯å¦å¼¹å‡ºæˆæƒçª—å£
+if not defined PY goto :nopython
+
+"%PY%" -c "import cv2, rapidocr_onnxruntime" >nul 2>&1
+if errorlevel 1 goto :nodeps
+
+echo [1/2] Python ¾ÍĞ÷
+echo.
+
+:check_device
+echo [2/2] ¼ì²éÊÖ»úÁ¬½Ó...
+"%PY%" -c "import adb_utils,sys;sys.exit(0 if adb_utils.get_devices() else 1)" >nul 2>&1
+if errorlevel 1 (
     echo.
-    echo   è¿å¥½åæŒ‰ä»»æ„é”®é‡æ–°æ£€æµ‹ï¼›æŒ‰ Ctrl+C é€€å‡ºã€‚
+    echo ==============================================
+    echo   [¾¯¸æ] Ã»¼ì²âµ½ÊÖ»ú
+    echo ==============================================
+    echo   1. Êı¾İÏß²åºÃÁËÂğ£¨ÒªÄÜ´«ÎÄ¼şµÄÄÇÖÖÏß£©
+    echo   2. ÊÖ»ú¿ªÁË USB µ÷ÊÔ¡¢²¢µãÁËÔÊĞíÂğ
+    echo   3. ÊÖ»úÉÏµÄÑ§Ï°Í¨Í£ÔÚ¡¾ÕÂ½ÚÁĞ±íÒ³¡¿Âğ
     echo.
-    pause
+    echo   ÅªºÃºó°´ÈÎÒâ¼üÖØĞÂ¼ì²â£»°´ Ctrl+C ÍË³ö¡£
+    pause >nul
     echo.
     goto :check_device
 )
 
-echo [2/3] è®¾å¤‡å·²è¿æ¥ï¼Œå”¤é†’å±å¹•...
-"%ADB%" shell input keyevent KEYCODE_WAKEUP >nul 2>&1
-
-echo [3/3] å¯åŠ¨åˆ·è¯¾è„šæœ¬...
 echo.
-echo æç¤ºï¼šè„šæœ¬è¿è¡ŒæœŸé—´è¯·ä¸è¦ç¢°æ‰‹æœºã€ä¸è¦æ‹”æ•°æ®çº¿ã€‚
-echo       å¦‚éœ€åœæ­¢ï¼Œè¯·å…³é—­æœ¬çª—å£ï¼Œæˆ–æŒ‰ Ctrl+Cã€‚
-echo.
+echo ½Å±¾ÔËĞĞÆÚ¼äÇë²»ÒªÅöÊÖ»ú¡¢²»Òª°ÎÊı¾İÏß¡£
+echo ÒªÍ£Ö¹£º¹Ø±Õ±¾´°¿Ú£¬»ò°´ Ctrl+C¡£
 echo ==============================================
 echo.
 
-"%PY%" main.py
+rem Python Êä³öÊÇ UTF-8£¬ÕâÀïÇĞÒ»ÏÂ¿ØÖÆÌ¨´úÂëÒ³£¬ÖĞÎÄÈÕÖ¾²Å²»»áÂÒÂë
+chcp 65001 >nul
+"%PY%" -u main.py
+chcp 936 >nul
 
 echo.
 echo ==============================================
-echo   è„šæœ¬å·²åœæ­¢ã€‚
+echo   ½Å±¾ÒÑÍ£Ö¹
 echo ==============================================
 pause
+exit /b 0
+
+:nopython
+echo [´íÎó] ÕÒ²»µ½ Python¡£
+echo        ÇëÔÚ±¾Ä¿Â¼ĞÂ½¨ python_path.txt£¬ÀïÃæĞ´Ò»ĞĞ python.exe µÄÍêÕûÂ·¾¶¡£
+pause
+exit /b 1
+
+:nodeps
+echo [´íÎó] Õâ¸ö Python È±ÉÙÒÀÀµ£º
+echo        %PY%
+echo.
+echo ½â¾ö·½·¨£ºÖ´ĞĞ
+echo        "%PY%" -m pip install rapidocr_onnxruntime opencv-python numpy
+pause
+exit /b 1
