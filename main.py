@@ -8,7 +8,7 @@
    - 视频：点播放 -> 尝试切 2 倍速 -> 看到结尾 -> 返回
    - 课件(PPT/PDF/Word)：点开 -> 停留 10 秒 -> 返回
    - 测验/作业/讨论：**绝对不做题**，一律跳过
-3. 视频若因 2 倍速导致任务点没变绿，自动用 1 倍速重播一次
+3. 视频播完立刻进入下一个任务点；任务点变绿有服务端延迟，不去等它、也不重播
 
 判定依据全部来自实测（vivo V2162A / 1080x2400）：
    橙点 H=16 S=181 V=255，绿点 H=77 S=246 V=208，灰点无高饱和像素
@@ -94,15 +94,46 @@ def scroll_list():
     time.sleep(1.8)
 
 
-def back_to_list(max_try=6):
-    """一路返回，直到回到章节列表页"""
+def _in_chaoxing():
+    """当前前台是不是学习通"""
+    out = adb.run_adb("shell", "dumpsys", "activity", "activities", timeout=20) or ""
+    return "com.chaoxing.mobile" in out
+
+
+def back_to_list(max_try=4):
+    """
+    回到章节列表页。
+    实测坑：无脑连按返回会把 App 按出前台，越退越远，之前在这白等了 10 分钟。
+    改成：按一次查一次，发现被按出 App 就把它拉回前台。
+    """
     for _ in range(max_try):
-        nodes = adb.ui_nodes()
-        if is_list_page(nodes):
+        if is_list_page(adb.ui_nodes()):
             return True
         log("  返回上一层...")
         adb.key_back()
-        time.sleep(2.0)
+        time.sleep(1.8)
+
+    nodes = adb.ui_nodes()
+    if is_list_page(nodes):
+        return True
+
+    if not _in_chaoxing():
+        log("  已退到学习通外面，拉回前台...")
+        adb.run_adb("shell", "monkey", "-p", "com.chaoxing.mobile",
+                    "-c", "android.intent.category.LAUNCHER", "1", timeout=25)
+        time.sleep(4)
+        if is_list_page(adb.ui_nodes()):
+            return True
+
+    # 试试点底部的「章节」标签回到章节目录
+    for n in nodes:
+        if n["text"] in ("章节", "目录") and n["clickable"]:
+            log(f"  点击「{n['text']}」标签...")
+            adb.tap(n["cx"], n["cy"])
+            time.sleep(3)
+            if is_list_page(adb.ui_nodes()):
+                return True
+            break
     return False
 
 
@@ -173,48 +204,120 @@ def wake_controls(max_try=4):
     return controls_visible(adb.screenshot_to_cv())
 
 
+def _speed_key(text):
+    """把 "2x" / "2X" / "2.0x" 统一成 "2"，方便匹配档位"""
+    t = (text or "").strip().lower().replace("×", "x").replace("x", "")
+    return t.replace(" ", "")
+
+
+def read_speed_menu(img):
+    """
+    读弹出的倍速菜单，返回 {档位: (屏幕cx, 屏幕cy)}。
+    实测菜单 5 项 OCR 全部能认出来，所以按文字点，比记坐标可靠得多。
+    """
+    found = {}
+    for text, cx, cy in _ocr_region(img, SPEED_MENU_REGION):
+        k = _speed_key(text)
+        for name in config.SPEED_MENU_RATIO:
+            if k == _speed_key(name) and name not in found:
+                found[name] = (cx, cy)
+                break
+    return found
+
+
 def set_speed(name):
     """
     切换倍速。
-    实测：必须先点一下画面让控件「激活」，才能点中右下角的倍速按钮；
-    直接点倍速按钮是没反应的。
+    实测两个坑：
+      1. 必须先点一下画面让控件「激活」，直接点右下角倍速是没反应的；
+      2. 换新视频时播放器布局可能和上一节不同，固定坐标会点空 —— 所以改成
+         先用 OCR 找到"倍速"两个字再点，菜单出来后也按文字点选项。
     """
     if name not in config.SPEED_MENU_RATIO:
         return False
-    for _ in range(3):
-        adb.tap_ratio(0.5, 0.35)
-        time.sleep(0.9)
-        if controls_visible(adb.screenshot_to_cv()):
-            break
+    wake_controls()
     log(f"  尝试切换到 {name}")
-    adb.tap_ratio(*config.PLAYER_SPEED_BTN_RATIO)
-    time.sleep(1.6)
-    adb.tap_ratio(*config.SPEED_MENU_RATIO[name])
-    time.sleep(1.5)
-    return True
+
+    for _ in range(3):
+        img = adb.screenshot_to_cv()
+        btn = None
+        for text, cx, cy in _ocr_region(img, SPEED_BTN_REGION):
+            if "倍速" in text:
+                btn = (cx, cy)
+                break
+        if btn:
+            adb.tap(int(btn[0]), int(btn[1]))
+        else:
+            adb.tap_ratio(*config.PLAYER_SPEED_BTN_RATIO)
+        time.sleep(1.5)
+
+        menu = read_speed_menu(adb.screenshot_to_cv())
+        if len(menu) >= 3:
+            if name in menu:
+                adb.tap(int(menu[name][0]), int(menu[name][1]))
+            else:
+                adb.tap_ratio(*config.SPEED_MENU_RATIO[name])
+            time.sleep(1.3)
+            return True
+
+        adb.tap_ratio(0.5, 0.35)      # 控件被隐藏了，唤出来再试
+        time.sleep(1.0)
+
+    log("  ⚠ 倍速菜单没弹出来")
+    return False
+
+
+# 播放器时间文字位置（相对横屏宽高）。实测要点：
+#  1. 上下必须留出留白，裁得太贴边 OCR 直接识别失败
+#  2. 右下角总时长和"倍速"按钮是上下叠着放的，所以纵向范围要卡在按钮之上
+TIME_LEFT_REGION = (0.030, 0.140, 0.790, 0.860)    # 左下：当前播放时间
+TIME_RIGHT_REGION = (0.875, 0.990, 0.790, 0.860)   # 右下：视频总时长
+SPEED_BTN_REGION = (0.900, 0.999, 0.880, 0.960)    # 右下角"倍速"按钮
+SPEED_MENU_REGION = (0.780, 0.990, 0.020, 0.980)   # 点开后弹出的竖排倍速菜单
+
+
+def _ocr_region(img, rect, scale=2):
+    """在指定区域做 OCR，返回 [(文本, 屏幕cx, 屏幕cy)]"""
+    h, w = img.shape[:2]
+    x0, x1, y0, y1 = rect
+    ox, oy = int(w * x0), int(h * y0)
+    crop = img[oy:int(h * y1), ox:int(w * x1)]
+    if crop.size == 0:
+        return []
+    big = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    return [(t, ox + cx / scale, oy + cy / scale)
+            for t, _c, cx, cy in adb.ocr_image(big)]
+
+
+def _read_clock_region(img, rect):
+    """
+    在指定区域里读一个时间值。
+    OCR 经常把一个时间拆成 "57:" + ":11" 两段，要把同一行的碎片拼回去再解析。
+    """
+    items = _ocr_region(img, rect)
+    if not items:
+        return None
+    lines = []
+    for text, cx, cy in sorted(items, key=lambda t: t[1]):
+        for ln in lines:
+            if abs(ln["cy"] - cy) <= 24:
+                ln["parts"].append(text)
+                break
+        else:
+            lines.append({"cy": cy, "parts": [text]})
+    for ln in lines:
+        clocks = adb.read_clock(["".join(ln["parts"])])
+        if clocks:
+            return clocks[0][0]
+    return None
 
 
 def _ocr_progress(img):
-    """
-    对一张横屏截图读进度：左侧=当前时间，右侧=总时长。
-    小图 OCR 容易认错（1 被认成 T），所以放大 2 倍再识别。
-    """
-    h, w = img.shape[:2]
-    left = img[int(h * 0.82):h, 0:int(w * 0.22)]
-    right = img[int(h * 0.82):h, int(w * 0.80):w]
-    cur = total = None
-    for crop, is_left in ((left, True), (right, False)):
-        if crop.size == 0:
-            continue
-        big = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-        clocks = adb.read_clock([t[0] for t in adb.ocr_image(big)])
-        if not clocks:
-            continue
-        val = max(c[0] for c in clocks)
-        if is_left:
-            cur = val
-        else:
-            total = val
+    """读 (当前时间, 总时长)。左边是当前、右边是总，各自独立读，互不干扰。"""
+    cur = _read_clock_region(img, TIME_LEFT_REGION)
+    total = _read_clock_region(img, TIME_RIGHT_REGION)
+    if cur is not None and total is not None and total < cur:
+        total = None
     return cur, total
 
 
@@ -257,6 +360,7 @@ def wait_video_done():
     """等视频播完，返回 True 表示正常结束"""
     start = time.time()
     log("  等待视频播放完成...")
+    last_cur, stall = None, 0
     while time.time() - start < config.VIDEO_MAX_WAIT:
         # 播放器自己退出了（变回竖屏）也算播完
         w, h = adb.screen_wh()
@@ -266,21 +370,31 @@ def wait_video_done():
 
         img = adb.screenshot_to_cv()
         if img is not None:
-            ocr = adb.ocr_image(img)
-            if not handle_quiz_and_decide(ocr):
+            if not handle_quiz_and_decide(adb.ocr_image(img)):
                 return False
 
         cur, total = read_progress()
-        # 必须同时拿到当前时间和总时长，且总时长大于当前时间，才敢判断
-        if cur is not None and total is not None and total > cur:
+        if cur is not None and total is not None:
             left = total - cur
             log(f"  进度 {cur}s/{total}s（剩余 {left}s）")
             if left <= config.VIDEO_END_MARGIN:
                 log("  ✅ 视频已播到结尾")
                 time.sleep(2)
                 return True
+        elif cur is not None:
+            log(f"  进度 {cur}s/未知（总时长没读到）")
         else:
-            log(f"  读不到完整进度（cur={cur} total={total}），继续等")
+            log("  读不到进度，继续等")
+
+        # 兜底：总时长读不到时，当前时间连续几次不前进，就当已经播完
+        if cur is not None and cur == last_cur:
+            stall += 1
+            if stall >= 3:
+                log("  ✅ 进度连续 3 次不前进，按播完处理")
+                return True
+        else:
+            stall = 0
+        last_cur = cur
         time.sleep(config.VIDEO_POLL_INTERVAL)
     log("  ⚠ 等待超时")
     return False
@@ -341,10 +455,10 @@ def play_video(btn, speed=None):
         return False
 
     log("  已进入播放器，等视频真正开始播放...")
-    for _ in range(24):
+    for _ in range(16):
         cur, total = read_progress()
-        if cur is not None and total:
-            log(f"  视频已开始：{cur}s/{total}s")
+        if cur is not None:
+            log(f"  视频已开始：{cur}s/{total if total else '?'}s")
             break
         time.sleep(1.5)
 
@@ -368,74 +482,65 @@ def open_doc(node):
 # 章节处理
 # ---------------------------------------------------------------
 
+def _fp(label, nodes):
+    """任务点指纹（按屏幕上位置估），用来记住哪些任务点已经处理过，避免反复重播"""
+    return label["y0"] // 60
+
+
 def process_chapter(num, done_set):
-    """处理一个章节：把里面所有未完成任务点做完"""
-    failed = {}
+    """
+    处理一个章节：把里面所有未完成任务点做完。
+
+    重要：任务点变绿在服务端可能有延迟，所以**播完就走，不等它变绿、也不重播**。
+    但要用指纹记住处理过的，否则同一个任务点会被反复重播。
+    """
+    state = {}          # 指纹 -> 已尝试次数（>=2 表示不再碰）
     scroll_tries = 0
 
-    for _round in range(60):
+    for _round in range(80):
         nodes = adb.ui_nodes()
         if not nodes:
             time.sleep(1.5)
             continue
 
         undone = find_undone(nodes)
-        if not undone:
+        cand = [n for n in undone if state.get(_fp(n, nodes), 0) < 2]
+        if not cand:
             if scroll_tries < 3:
                 scroll_tries += 1
-                log("  当前屏看不到未完成任务点，向下找...")
+                log("  当前屏没有待做任务点，向下找...")
                 scroll_list()
                 continue
-            log("  ✅ 本章任务点全部完成")
+            log("  ✅ 本章任务点都处理过了")
             return True
 
         scroll_tries = 0
-        label = undone[0]
+        label = cand[0]
+        fp = _fp(label, nodes)
         kind, target = classify_task(nodes, label)
-        key = (kind, label["cy"] // 30)
 
         if kind == "skip":
             log("  ⏭ 测验/作业类任务点，按要求不做题，跳过")
-            failed[key] = 99
+            state[fp] = 2
             continue
         if kind == "unknown":
             log("  ⚠ 认不出任务点类型，跳过")
-            failed[key] = failed.get(key, 0) + 1
-            if failed[key] >= 2:
-                return False
-            time.sleep(1)
+            state[fp] = 2
             continue
 
-        attempt = failed.get(key, 0)
-        if attempt >= 3:
-            log("  ⚠ 该任务点多次处理无效，跳过")
-            continue
+        state[fp] = state.get(fp, 0) + 1
 
         if kind == "video":
-            log(f"  ▶ 处理视频任务点（第 {attempt + 1} 次尝试）")
-            speed = config.TARGET_SPEED if attempt == 0 else config.FALLBACK_SPEED
-            play_video(target, speed)
-            time.sleep(2.5)
-            after = adb.ui_nodes()
-            still = [n for n in find_undone(after) if abs(n["cy"] - label["cy"]) < 220]
-            if still and attempt == 0:
-                log(f"  ⚠ {speed} 播完仍显示未完成，改用 {config.FALLBACK_SPEED} 重播")
-                failed[key] = 1
-            elif still:
-                log("  ⚠ 原速重播后仍未完成，跳过")
-                failed[key] = 3
+            log(f"  ▶ 处理视频任务点（第 {state[fp]} 次）")
+            if play_video(target, config.TARGET_SPEED):
+                state[fp] = 99          # 播完了，本节不再碰它
+                log("  ✅ 视频播完，继续下一个任务点")
             else:
-                log("  ✅ 任务点已完成")
-                failed.pop(key, None)
+                log("  ⚠ 视频没播成，稍后重试一次")
         elif kind == "doc":
             open_doc(target)
-            after = adb.ui_nodes()
-            still = [n for n in find_undone(after) if abs(n["cy"] - label["cy"]) < 220]
-            if still:
-                log("  ⚠ 课件看完仍显示未完成，跳过")
-                failed[key] = 3
-            else:
-                log("  ✅ 课件任务点已完成")
+            state[fp] = 99
+            log("  ✅ 课件停留完成，继续")
 
         time.sleep(1.2)
 
