@@ -110,9 +110,20 @@ def sec_key(num):
 # ---------------------------------------------------------------
 
 def is_list_page(nodes):
-    """出现 2 个以上章节编号，判定为章节列表页"""
+    """
+    判定是否在课程的「章节」列表页。
+    光看章节编号不保险：学习通首页的推荐卡片里有「1.73」「1.81」
+    这类评分/人数，同样能被 SECTION_NUM_RE 匹配到，会把首页当成章节页，
+    接着按那些坐标去点击就是瞎点（实测过）。
+    所以再加一道：课程页有「任务 / 知识图谱 / 章节」标签栏。
+    """
     cnt = sum(1 for n in nodes if re.fullmatch(config.SECTION_NUM_RE, n["text"]))
-    return cnt >= 2
+    if cnt < 2:
+        return False
+    if any(n["text"] in ("章节", "任务", "知识图谱") for n in nodes):
+        return True
+    # 少数版本没有这排标签，这时要求章节数量明显多于首页的偶发数字
+    return cnt >= 4
 
 
 def scan_sections(img, nodes):
