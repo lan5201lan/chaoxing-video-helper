@@ -136,11 +136,64 @@ def pick_target(secs, done):
     return cands[0]
 
 
+def find_next_target(done, max_scroll=40):
+    """
+    在当前课程的章节列表里找下一个要做的橙点章节。
+    先滑回顶部再一屏一屏往下找；滚到底（屏幕内容不再变化）才认定刷完。
+    返回章节 dict，或 None 表示没有待做章节。
+    """
+    scroll_to_top()
+    prev = None
+    for _ in range(max_scroll):
+        nodes = adb.ui_nodes()
+        if not is_list_page(nodes):
+            return None
+        img = adb.screenshot_to_cv()
+        secs = scan_sections(img, nodes)
+        orange = [s for s in secs if s["color"] == "orange"]
+        green = [s for s in secs if s["color"] == "green"]
+        log(f"本屏章节 {len(secs)} 个：橙 {len(orange)} 绿 {len(green)}")
+        target = pick_target(secs, done)
+        if target:
+            return target
+        nums = tuple(sorted((s["num"] for s in secs), key=sec_key))
+        if prev is not None and nums == prev:
+            log("🎉 已滚到底且没有橙点章节，本课程全部刷完了")
+            return None
+        prev = nums
+        log("本屏没有待做章节，向下滚动...")
+        scroll_list()
+    log("⚠ 滚动次数用尽，先停下（可重新启动接着刷）")
+    return None
+
+
 def scroll_list():
     """向下滚动章节列表"""
     w, h = adb.screen_wh()
     adb.swipe(w // 2, int(h * 0.78), w // 2, int(h * 0.30), duration=600)
     time.sleep(1.8)
+
+
+def scroll_to_top(max_swipes=10):
+    """
+    把章节列表滑回顶部再扫描。
+    不这么做的后果实测过：处理完 1.3 后为找任务点连续下滑 3 屏，
+    列表停在中间，2.1~2.3 被滚出屏幕后直接跳去 3.1，整段漏刷。
+    """
+    prev = None
+    for _ in range(max_swipes):
+        nodes = adb.ui_nodes()
+        nums = [n["text"] for n in nodes if re.fullmatch(config.SECTION_NUM_RE, n["text"])]
+        if not nums:
+            return False
+        first = min(nums, key=sec_key)
+        if prev is not None and first == prev:
+            return True                      # 再滑也不变，已经到顶
+        prev = first
+        w, h = adb.screen_wh()
+        adb.swipe(w // 2, int(h * 0.30), w // 2, int(h * 0.78), duration=500)
+        time.sleep(1.3)
+    return False
 
 
 def _in_chaoxing():
@@ -631,7 +684,6 @@ def main():
     prog_path = config.PROGRESS_FILE
 
     chapter_count = 0
-    idle_rounds = 0
 
     try:
         while True:
@@ -659,25 +711,14 @@ def main():
                     log(f"📚 当前课程：{course_name}")
                 if done:
                     log(f"   该课程历史进度 {len(done)} 节: {sorted(done, key=sec_key)}")
-                idle_rounds = 0
 
-            img = adb.screenshot_to_cv()
-            secs = scan_sections(img, nodes)
-            orange = [s for s in secs if s["color"] == "orange"]
-            green = [s for s in secs if s["color"] == "green"]
-            log(f"本屏章节 {len(secs)} 个：橙 {len(orange)} 绿 {len(green)}")
-
-            target = pick_target(secs, done)
+            # 先回顶部再逐屏向下找下一个橙点章节。
+            # 不回顶 + 限次数（原来"连滚 8 屏就收工"）会漏：章节多的课
+            # 一屏 8 节，滚 8 屏就到顶，后面的章节永远轮不到。
+            target = find_next_target(done)
             if not target:
-                idle_rounds += 1
-                if idle_rounds > 8:
-                    log("🎉 连滚 8 屏都没有橙点章节，应该全部刷完了")
-                    break
-                log("本屏没有待做章节，向下滚动...")
-                scroll_list()
-                continue
+                break
 
-            idle_rounds = 0
             log(f"➡ 进入章节 {target['num']}（橙点）")
             adb.tap(target["cx"], target["cy"])
             time.sleep(3.5)
