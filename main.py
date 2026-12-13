@@ -39,17 +39,66 @@ def log(msg):
 # 进度记录
 # ---------------------------------------------------------------
 
-def load_progress():
-    if os.path.exists(config.PROGRESS_FILE):
-        with open(config.PROGRESS_FILE, "r", encoding="utf-8") as f:
+def load_progress(path=None):
+    path = path or config.PROGRESS_FILE
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
             return set(line.strip() for line in f if line.strip())
     return set()
 
 
-def save_progress(done):
-    with open(config.PROGRESS_FILE, "w", encoding="utf-8") as f:
+def save_progress(done, path=None):
+    path = path or config.PROGRESS_FILE
+    with open(path, "w", encoding="utf-8") as f:
         for num in sorted(done):
             f.write(num + "\n")
+
+
+# ---------------------------------------------------------------
+# 课程识别 / 按课程隔离的进度文件
+#
+# 为什么要按课程分开：不同课程的章节编号都是 1.1、2.1、3.1…
+# 如果共用一份 progress.txt，换课后新课程的 1.1 会被当成
+# 「已刷过」直接跳过，导致整门课漏刷。
+# ---------------------------------------------------------------
+
+TITLE_BAR_SKIP = {
+    "返回按钮", "返回", "客服", "任务", "知识图谱", "章节",
+    "更多", "资料", "讨论", "考试", "作业", "通知", "首页",
+}
+
+
+def detect_course_name(nodes):
+    """
+    从章节列表页的标题栏读课程名。
+    实测：标题栏在最上方（y≈127），同排还有「返回按钮」「客服」，
+    课程名是这一排最长的那段文字。
+    """
+    cands = []
+    for n in nodes:
+        t = n["text"]
+        if not t or t in TITLE_BAR_SKIP:
+            continue
+        if n["y0"] > 200:                       # 只看标题栏
+            continue
+        if re.fullmatch(config.SECTION_NUM_RE, t):
+            continue
+        cands.append((len(t), t))
+    if not cands:
+        return None
+    return max(cands)[1]
+
+
+def safe_filename(name):
+    return re.sub(r'[\\/:*?"<>|\s]+', "_", name or "").strip("_")[:60]
+
+
+def progress_path_for(course):
+    """每门课一个进度文件；认不出课程名时退回旧的单一文件"""
+    if not course:
+        return config.PROGRESS_FILE
+    base = os.path.dirname(config.PROGRESS_FILE)
+    return os.path.join(base, "progress_%s.txt" % safe_filename(course))
 
 
 def sec_key(num):
@@ -577,9 +626,9 @@ def main():
     log("-" * 54)
     time.sleep(2)
 
-    done = load_progress()
-    if done:
-        log(f"已加载历史进度 {len(done)} 节: {sorted(done)}")
+    done = set()
+    course_name = None
+    prog_path = config.PROGRESS_FILE
 
     chapter_count = 0
     idle_rounds = 0
@@ -593,6 +642,24 @@ def main():
                     log("⚠ 无法回到列表页，请手动切到章节列表")
                     time.sleep(6)
                 continue
+
+            # 课程识别：首次读课程名；运行中手动换课也能自动切换进度文件
+            cur_course = detect_course_name(nodes)
+            if cur_course and cur_course != course_name:
+                old = course_name
+                course_name = cur_course
+                prog_path = progress_path_for(course_name)
+                # 旧版单一的 progress.txt 不再沿用：换课后编号会撞车，
+                # 硬猜它属于哪门课会把新课程的 1.1 误判成已刷。
+                # 已完成的章节本来就是绿点，本来就会被跳过，不迁移也不影响正确性。
+                done = load_progress(prog_path)
+                if old:
+                    log(f"📚 检测到课程切换：{old} → {course_name}")
+                else:
+                    log(f"📚 当前课程：{course_name}")
+                if done:
+                    log(f"   该课程历史进度 {len(done)} 节: {sorted(done, key=sec_key)}")
+                idle_rounds = 0
 
             img = adb.screenshot_to_cv()
             secs = scan_sections(img, nodes)
@@ -619,7 +686,7 @@ def main():
             back_to_list()
 
             done.add(target["num"])
-            save_progress(done)
+            save_progress(done, prog_path)
             if ok:
                 chapter_count += 1
                 log(f"🎉 第 {chapter_count} 节完成（{target['num']}），累计 {len(done)} 节")
@@ -629,7 +696,7 @@ def main():
 
     except KeyboardInterrupt:
         log("\n⚠ 用户中断")
-        save_progress(done)
+        save_progress(done, prog_path)
         log(f"本次完成 {chapter_count} 节，累计 {len(done)} 节")
         sys.exit(0)
 
