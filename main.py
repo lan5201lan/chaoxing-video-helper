@@ -13,6 +13,7 @@
 判定依据全部来自实测（vivo V2162A / 1080x2400）：
    橙点 H=16 S=181 V=255，绿点 H=77 S=246 V=208，灰点无高饱和像素
 """
+import hashlib
 import os
 import re
 import sys
@@ -93,12 +94,48 @@ def safe_filename(name):
     return re.sub(r'[\\/:*?"<>|\s]+', "_", name or "").strip("_")[:60]
 
 
+def course_key(course):
+    """
+    课程身份指纹：直接拿标题原文算哈希，**不做任何规整**。
+    标题哪怕只改一个字（甚至只多一个空格），指纹就完全不同，
+    对应的进度文件也就不是同一份 —— 等于一门新课程，从零开始跑。
+    """
+    return hashlib.md5((course or "").encode("utf-8")).hexdigest()[:8]
+
+
 def progress_path_for(course):
-    """每门课一个进度文件；认不出课程名时退回旧的单一文件"""
+    """
+    每门课一个进度文件；认不出课程名时退回旧的单一文件。
+
+    文件名 = progress_{可读标题}_{标题哈希}.txt
+    - 可读部分方便你肉眼认课；
+    - 哈希部分保证「标题改一个字 = 另一门课」：
+      原来的文件名只由 safe_filename 生成，遇到「1」和「l」、「（1）」和「(1)」、
+      空格和逗号这类差异，会被清洗成同一个名字，两份进度互相顶掉。
+    """
     if not course:
         return config.PROGRESS_FILE
     base = os.path.dirname(config.PROGRESS_FILE)
-    return os.path.join(base, "progress_%s.txt" % safe_filename(course))
+    return os.path.join(base, "progress_%s_%s.txt" % (safe_filename(course), course_key(course)))
+
+
+def adopt_legacy_progress(course, path):
+    """
+    第一次用新命名规则时，把老文件 progress_课程名.txt 改名接管过来，
+    免得已经刷过的课被当成全新的再扫一遍。只接管、不合并。
+    """
+    if not course or os.path.exists(path):
+        return False
+    legacy = os.path.join(os.path.dirname(config.PROGRESS_FILE),
+                          "progress_%s.txt" % safe_filename(course))
+    if not os.path.exists(legacy):
+        return False
+    try:
+        os.replace(legacy, path)
+    except OSError:
+        return False
+    log(f"   ↺ 接手旧进度文件：{os.path.basename(legacy)} → {os.path.basename(path)}")
+    return True
 
 
 def sec_key(num):
@@ -693,6 +730,7 @@ def main():
     done = set()
     course_name = None
     prog_path = config.PROGRESS_FILE
+    no_title_warned = False
 
     chapter_count = 0
 
@@ -715,13 +753,21 @@ def main():
                 # 旧版单一的 progress.txt 不再沿用：换课后编号会撞车，
                 # 硬猜它属于哪门课会把新课程的 1.1 误判成已刷。
                 # 已完成的章节本来就是绿点，本来就会被跳过，不迁移也不影响正确性。
+                adopt_legacy_progress(course_name, prog_path)
                 done = load_progress(prog_path)
                 if old:
                     log(f"📚 检测到课程切换：{old} → {course_name}")
                 else:
                     log(f"📚 当前课程：{course_name}")
+                log(f"   进度文件：{os.path.basename(prog_path)}"
+                    f"（标题逐字比对，改一个字就算新课程）")
                 if done:
                     log(f"   该课程历史进度 {len(done)} 节: {sorted(done, key=sec_key)}")
+                no_title_warned = False
+            elif cur_course is None and course_name and not no_title_warned:
+                log("⚠ 这一屏读不到课程标题，暂用上一门课的进度；"
+                    "若刚手动换课，请等标题栏加载出来")
+                no_title_warned = True
 
             # 先回顶部再逐屏向下找下一个橙点章节。
             # 不回顶 + 限次数（原来"连滚 8 屏就收工"）会漏：章节多的课
