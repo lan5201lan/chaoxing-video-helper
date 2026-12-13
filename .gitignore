@@ -12,5 +12,5 @@ __pycache__/
 *.pyc
 
 # 个人课程进度（含隐私，不上传）
-# 每门课一个文件：progress_课程名.txt
+# 每门课一个文件：progress_课程名_标题哈希.txt
 progress*.txt
