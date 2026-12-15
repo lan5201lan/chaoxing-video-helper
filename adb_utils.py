@@ -364,6 +364,8 @@ def ui_nodes(retries=2):
                 continue
             nodes.append({
                 "text": (n.get("text") or n.get("content-desc") or "").strip(),
+                "desc": (n.get("content-desc") or "").strip(),
+                "res_id": (n.get("resource-id") or ""),
                 "cls": (n.get("class") or "").split(".")[-1],
                 "x0": x0, "y0": y0, "x1": x1, "y1": y1,
                 "cx": (x0 + x1) // 2, "cy": (y0 + y1) // 2,

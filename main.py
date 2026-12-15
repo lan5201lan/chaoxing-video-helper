@@ -139,12 +139,69 @@ def adopt_legacy_progress(course, path):
 
 
 def sec_key(num):
-    return tuple(int(x) for x in num.split("."))
+    """
+    章节排序键。
+    - 数字编号：1.2 → (0, 1, 2)，按数字比（1.10 排在 1.9 后面）
+    - 无编号章节（如「导论」）→ (-1,)，排最前面
+    """
+    if re.fullmatch(r"\d+(?:\.\d+)*", num or ""):
+        return (0,) + tuple(int(x) for x in num.split("."))
+    return (-1,)
 
 
 # ---------------------------------------------------------------
 # 章节列表
 # ---------------------------------------------------------------
+
+def section_rows(nodes):
+    """
+    从控件树抽出当前屏可见的章节行，兼容学习通两种章节列表布局：
+
+    A 旧版：章节号是独立文本节点，如 text="1.1"（形势与政策1 等课程）
+    B 新版（2026-12 实测，大学生国家安全教育）：
+        每行是一个 ViewGroup，里面有
+          - tv_icon ：橙/绿圆圈（圈里印着该章节任务点数，如 "2"）
+          - tv_title：章节标题，章节号和标题粘在一起，如 "1.1 总体国家安全观的创立"
+        没有编号的章节（如「导论」）tv_title 只有标题本身，靠 resource-id 认出来
+    返回 [{num, title, cx, cy}]，num 是进度记录的键；按屏幕 y 从上到下排序。
+    """
+    rows = []
+    for n in nodes:
+        t = n["text"]
+        if n["y0"] < 250:                                    # 标题栏（课程名也用 tv_title id）
+            continue
+        if re.fullmatch(config.SECTION_NUM_RE, t):          # A 旧版
+            rows.append({"num": t, "title": t, "cx": n["cx"], "cy": n["cy"]})
+            continue
+        if not (n.get("res_id") or "").endswith("tv_title"): # B 新版
+            continue
+        m = re.match(r"^(\d+(?:\.\d+)+)\s*(\S.*)$", t)
+        if m:
+            rows.append({"num": m.group(1), "title": t, "cx": n["cx"], "cy": n["cy"]})
+        elif t:
+            rows.append({"num": t, "title": t, "cx": n["cx"], "cy": n["cy"]})
+
+    seen, out = set(), []
+    for r in sorted(rows, key=lambda r: r["cy"]):
+        k = (r["num"], r["cy"] // 60)
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return out
+
+
+def _dot_cy(nodes, row):
+    """
+    取样用的 y。新版布局里标题折成两行时，标题中心会偏离左侧圆圈一截，
+    所以优先用同一行 tv_icon（圆圈本身）的中心来采样。
+    """
+    icons = [n for n in nodes if (n.get("res_id") or "").endswith("tv_icon")]
+    for ic in icons:
+        if ic["x0"] < row["cx"] and abs(ic["cy"] - row["cy"]) <= 80:
+            return ic["cy"]
+    return row["cy"]
+
 
 def is_list_page(nodes):
     """
@@ -154,7 +211,7 @@ def is_list_page(nodes):
     接着按那些坐标去点击就是瞎点（实测过）。
     所以再加一道：课程页有「任务 / 知识图谱 / 章节」标签栏。
     """
-    cnt = sum(1 for n in nodes if re.fullmatch(config.SECTION_NUM_RE, n["text"]))
+    cnt = len(section_rows(nodes))
     if cnt < 2:
         return False
     if any(n["text"] in ("章节", "任务", "知识图谱") for n in nodes):
@@ -166,11 +223,10 @@ def is_list_page(nodes):
 def scan_sections(img, nodes):
     """扫描当前屏可见的章节，附带圆点颜色"""
     secs = []
-    for n in nodes:
-        if not re.fullmatch(config.SECTION_NUM_RE, n["text"]):
-            continue
-        color = adb.sample_dot_color(img, n["cy"])
-        secs.append({"num": n["text"], "cx": n["cx"], "cy": n["cy"], "color": color})
+    for r in section_rows(nodes):
+        color = adb.sample_dot_color(img, _dot_cy(nodes, r))
+        secs.append({"num": r["num"], "title": r["title"],
+                     "cx": r["cx"], "cy": r["cy"], "color": color})
     secs.sort(key=lambda s: s["cy"])
     return secs
 
@@ -231,10 +287,10 @@ def scroll_to_top(max_swipes=10):
     prev = None
     for _ in range(max_swipes):
         nodes = adb.ui_nodes()
-        nums = [n["text"] for n in nodes if re.fullmatch(config.SECTION_NUM_RE, n["text"])]
-        if not nums:
+        rows = section_rows(nodes)
+        if not rows:
             return False
-        first = min(nums, key=sec_key)
+        first = min((r["num"] for r in rows), key=sec_key)
         if prev is not None and first == prev:
             return True                      # 再滑也不变，已经到顶
         prev = first
@@ -248,6 +304,22 @@ def _in_chaoxing():
     """当前前台是不是学习通"""
     out = adb.run_adb("shell", "dumpsys", "activity", "activities", timeout=20) or ""
     return "com.chaoxing.mobile" in out
+
+
+def looks_logged_out(nodes):
+    """
+    学习通被顶下线/退到登录页时识别出来，给一句人话提示，
+    否则脚本只会反复「当前不在章节列表页，正在返回…」还乱按返回键。
+    实测两种形态：
+      - 弹窗「你的学习通账号于14:33在【iPhone 15 Pro】设备上登录。…」
+      - 登录页含「登录」「密码」「其他登录方式」
+    """
+    texts = [n["text"] for n in nodes if n["text"]]
+    if any("学习通账号于" in t for t in texts):
+        return "被顶下线弹窗"
+    if "其他登录方式" in texts or ("密码" in texts and "登录" in texts):
+        return "登录页"
+    return None
 
 
 def back_to_list(max_try=4):
@@ -401,7 +473,8 @@ def set_speed(name):
             adb.tap_ratio(*config.PLAYER_SPEED_BTN_RATIO)
         time.sleep(1.5)
 
-        menu = read_speed_menu(adb.screenshot_to_cv())
+        shot = adb.screenshot_to_cv()
+        menu = read_speed_menu(shot)
         if len(menu) >= 3:
             if name in menu:
                 adb.tap(int(menu[name][0]), int(menu[name][1]))
@@ -409,11 +482,29 @@ def set_speed(name):
                 adb.tap_ratio(*config.SPEED_MENU_RATIO[name])
             time.sleep(1.3)
             return True
+        if _speed_locked_toast(shot):
+            # 实测（大学生国家安全教育）：点倍速弹 toast
+            # 「该视频教师已关闭倍速功能，任务点完成后可倍速」，不是没点中
+            log("  ℹ 该视频被教师关闭了倍速（任务点完成后才能倍速），按原速播放")
+            return "locked"
 
         adb.tap_ratio(0.5, 0.35)      # 控件被隐藏了，唤出来再试
         time.sleep(1.0)
 
     log("  ⚠ 倍速菜单没弹出来")
+    return False
+
+
+SPEED_LOCKED_REGION = (0.05, 0.95, 0.28, 0.72)
+
+
+def _speed_locked_toast(img):
+    """识别「教师已关闭倍速」的 toast（屏幕中间一条）"""
+    if img is None:
+        return False
+    for text, _cx, _cy in _ocr_region(img, SPEED_LOCKED_REGION):
+        if "关闭倍速" in text or "教师已关闭" in text:
+            return True
     return False
 
 
@@ -568,7 +659,9 @@ def apply_speed(name):
     并真的测一下「视频推进 / 真实时间」确认生效。
     """
     for attempt in range(3):
-        set_speed(name)
+        res = set_speed(name)
+        if res == "locked":
+            return False                 # 老师关了倍速，重试也没用，直接原速播
         time.sleep(1.0)
         before, _total = read_progress()
         if before is None:
@@ -731,6 +824,7 @@ def main():
     course_name = None
     prog_path = config.PROGRESS_FILE
     no_title_warned = False
+    logged_out_warned = False
 
     chapter_count = 0
 
@@ -738,11 +832,22 @@ def main():
         while True:
             nodes = adb.ui_nodes()
             if not is_list_page(nodes):
+                why = looks_logged_out(nodes)
+                if why:
+                    if not logged_out_warned:
+                        log(f"⚠ 学习通现在是【{why}】，手机已经不在课程页面里，"
+                            f"脚本暂停不动它。请在手机上重新登录/关掉弹窗，"
+                            f"回到该课程的「章节」列表页")
+                        logged_out_warned = True
+                    time.sleep(8)
+                    continue
+                logged_out_warned = False
                 log("当前不在章节列表页，正在返回...")
                 if not back_to_list():
                     log("⚠ 无法回到列表页，请手动切到章节列表")
                     time.sleep(6)
                 continue
+            logged_out_warned = False
 
             # 课程识别：首次读课程名；运行中手动换课也能自动切换进度文件
             cur_course = detect_course_name(nodes)
