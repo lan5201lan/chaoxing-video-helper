@@ -166,14 +166,22 @@ def section_rows(nodes):
     返回 [{num, title, cx, cy}]，num 是进度记录的键；按屏幕 y 从上到下排序。
     """
     rows = []
+    sub_cy = [n["cy"] for n in nodes if (n.get("res_id") or "").endswith("tv_sub_index")]
     for n in nodes:
         t = n["text"]
         if n["y0"] < 250:                                    # 标题栏（课程名也用 tv_title id）
             continue
-        if re.fullmatch(config.SECTION_NUM_RE, t):          # A 旧版
+        if re.fullmatch(config.SECTION_NUM_RE, t):          # A 旧版 / C 的 tv_sub_index 编号
             rows.append({"num": t, "title": t, "cx": n["cx"], "cy": n["cy"]})
             continue
         if not (n.get("res_id") or "").endswith("tv_title"): # B 新版
+            continue
+        if n["y0"] < 600 and re.match(r"^\d+\s+\S", t):
+            # 标签式详情页顶部的「1 学习目标」「2 教学视频」也用 tv_title id，
+            # 别把它们当成无编号章节
+            continue
+        if any(abs(n["cy"] - y) <= 25 for y in sub_cy):
+            # C 布局（线性代数等）：编号在 tv_sub_index、纯标题在 tv_title，同一行已经记过编号行
             continue
         m = re.match(r"^(\d+(?:\.\d+)+)\s*(\S.*)$", t)
         if m:
@@ -211,6 +219,8 @@ def is_list_page(nodes):
     接着按那些坐标去点击就是瞎点（实测过）。
     所以再加一道：课程页有「任务 / 知识图谱 / 章节」标签栏。
     """
+    if is_tab_detail_page(nodes):          # 章节详情页的标签栏不是章节列表
+        return False
     cnt = len(section_rows(nodes))
     if cnt < 2:
         return False
@@ -712,13 +722,268 @@ def play_video(btn, speed=None):
 
 
 def open_doc(node):
-    """打开课件停留一会儿再退出"""
+    """打开课件停留一会儿再退出（旧版详情页的课件任务点）"""
     adb.tap(node["cx"], node["cy"])
     log(f"  打开课件，停留 {config.DOC_STAY_SECONDS}s")
     time.sleep(config.DOC_LOAD_SECONDS)
     time.sleep(config.DOC_STAY_SECONDS)
     adb.key_back()
     time.sleep(2.5)
+
+
+# ---------------------------------------------------------------
+# 新版「标签式」章节详情页（实测：线性代数(第17期）、大学生国家安全教育）
+#
+# 页面结构：标题下面是横向可滑的标签栏
+#   1 学习目标 | 2 教学视频 | 3 教学课件 | 4 本节测验 | 5 知识拓展
+# 每个标签下面是各自的内容：
+#   - 教学视频：一个或多个视频任务点，未完成是「任务点」+「播放」按钮，
+#               完成是「任务点已完成」；视频多了要往下滑才看得到
+#   - 教学课件：一个或多个文件（.ppt/.pdf…）；点开是竖屏文档阅读器，
+#               要一路滑到底部
+#   - 本节测验/章节测验/本节自测：做题，按规矩一律不碰
+# 旧版详情页没有这条标签栏，仍走原来的 process_chapter 逻辑。
+# ---------------------------------------------------------------
+
+TAB_PAGE_HINTS = ("学习目标", "教学视频", "教学课件", "本节测验",
+                  "本节自测", "章节测验", "知识拓展", "视频")
+
+
+def detail_tabs(nodes):
+    """读出详情页标签栏里的标签 [{name, node, clickable}]；不是标签式页返回 []"""
+    tabs = {}
+    for n in nodes:
+        if not (380 <= n["y0"] <= 530):
+            continue
+        m = re.match(r"^\d+\s*(\S{1,8})$", (n["text"] or "").strip())
+        if not m:
+            continue
+        name = m.group(1)
+        cur = tabs.get(name)
+        if cur is None or (n["clickable"] and not cur["clickable"]):
+            tabs[name] = {"name": name, "node": n, "clickable": n["clickable"]}
+    return list(tabs.values())
+
+
+def is_tab_detail_page(nodes):
+    tabs = detail_tabs(nodes)
+    if len(tabs) < 2:
+        return False
+    return any(t["name"] in TAB_PAGE_HINTS for t in tabs)
+
+
+def ensure_tab(keyword):
+    """
+    切到名字里含 keyword 的标签（如 '学习视频'→用 '视频'、'课件'、'学习目标'）。
+    标签栏横向可滚动，当前屏看不到就左右滑着找；已经是当前标签就直接算到位。
+    """
+    for direction in ("left", "right"):
+        for _ in range(5):
+            for t in detail_tabs(adb.ui_nodes()):
+                if keyword in t["name"]:
+                    if t["clickable"]:
+                        adb.tap(t["node"]["cx"], t["node"]["cy"])
+                        time.sleep(3.0)
+                    else:
+                        time.sleep(0.6)      # 当前就停在这个标签上
+                    return True
+            w, h = adb.screen_wh()
+            y = int(h * 0.187)               # 标签栏中心高度（2400 屏≈449）
+            if direction == "left":
+                adb.swipe(int(w * 0.83), y, int(w * 0.23), y, 350)
+            else:
+                adb.swipe(int(w * 0.23), y, int(w * 0.83), y, 350)
+            time.sleep(0.7)
+    return False
+
+
+def _same_img(a, b):
+    if a is None or b is None or a.shape != b.shape:
+        return False
+    return float(cv2.absdiff(a, b).mean()) / 255.0 < 0.003
+
+
+def _scroll_tab_top(max_swipes=5):
+    """把当前标签的内容区滑回顶部"""
+    prev = adb.screenshot_to_cv()
+    for _ in range(max_swipes):
+        adb.swipe(540, 900, 540, 1850, 350)
+        time.sleep(0.9)
+        img = adb.screenshot_to_cv()
+        if _same_img(prev, img):
+            return
+        prev = img
+
+
+def _scroll_tab_down():
+    """当前标签内容区向下翻一屏"""
+    adb.swipe(540, 1850, 540, 750, 400)
+    time.sleep(1.2)
+
+
+def _block_fp(img, label, size=16):
+    """
+    任务点块的画面指纹（标签下面那块视频封面缩略图的灰度小图）。
+    用来识别「这一块已经播过了」，防止页面状态没及时刷新时把同一条视频重播。
+    """
+    if img is None:
+        return None
+    h = img.shape[0]
+    y0 = min(h - 1, label["y1"] + 40)
+    y1 = min(h, y0 + 320)
+    if y1 - y0 < 20:
+        return None
+    patch = cv2.cvtColor(img[y0:y1, :], cv2.COLOR_BGR2GRAY)
+    return cv2.resize(patch, (size, size), interpolation=cv2.INTER_AREA).astype("float32")
+
+
+def _fp_match(a, b, thr=14.0):
+    if a is None or b is None:
+        return False
+    return float(cv2.absdiff(a, b).mean()) <= thr
+
+
+def watch_tab_videos():
+    """处理「教学视频」标签：把所有未完成视频逐个播完，视频多了会往下滑着找"""
+    _scroll_tab_top()
+    tried = []            # 已经处理过的视频块指纹
+    img = adb.screenshot_to_cv()
+    still = 0
+    for _ in range(30):
+        nodes = adb.ui_nodes()
+        img = adb.screenshot_to_cv()
+        undone = [n for n in nodes
+                  if n["cls"] == "TextView" and n["text"] == config.TASK_LABEL_UNDONE
+                  and n["y0"] > 520]
+        target = None
+        for n in sorted(undone, key=lambda x: x["y0"]):
+            fp = _block_fp(img, n)
+            if any(_fp_match(fp, t) for t in tried):
+                continue
+            target = (n, fp)
+            break
+        if target is not None:
+            label, fp = target
+            kind, btn = classify_task(nodes, label)
+            tried.append(fp)
+            if kind == "video" and btn is not None:
+                log("  ▶ 教学视频任务点：开始播放")
+                ok = play_video(btn, config.TARGET_SPEED)
+                log("  ✅ 视频播完，继续找下一个" if ok else "  ⚠ 视频没播成，跳过这个")
+            elif kind == "skip":
+                log("  ⏭ 测验类任务点，跳过")
+            else:
+                log("  ⚠ 认不出这个任务点的播放按钮，跳过")
+            time.sleep(1.5)
+            still = 0
+            continue
+        # 当前屏没有新的未完成任务点：往下滑看是不是还有第二个/第三个视频
+        _scroll_tab_down()
+        img2 = adb.screenshot_to_cv()
+        if _same_img(img, img2):
+            still += 1
+            if still >= 2:
+                break                       # 滑不动了 = 到底了
+        else:
+            still = 0
+    log("  ✅ 教学视频标签处理完")
+
+
+def _is_doc_name(text):
+    """.ppt/.pdf/.docx 等可打开阅读的课件；.swf 打开是系统分享面板，不算"""
+    t = (text or "").strip().lower()
+    if t.endswith(".swf"):
+        return False
+    return any(t.endswith(e) for e in config.DOC_EXTS)
+
+
+def scroll_doc_to_bottom(max_swipes=80):
+    """把文档阅读器里的课件一路滑到最底部"""
+    prev = adb.screenshot_to_cv()
+    same = 0
+    for i in range(max_swipes):
+        adb.swipe(540, 1900, 540, 700, 350)
+        time.sleep(0.9)
+        img = adb.screenshot_to_cv()
+        if _same_img(prev, img):
+            same += 1
+            if same >= 2:
+                log(f"  课件已滑到底部（滑动 {i + 1} 次）")
+                break
+        else:
+            same = 0
+        prev = img
+    else:
+        log("  ⚠ 课件滑动次数用尽")
+    time.sleep(1.5)
+
+
+def _leave_doc_viewer():
+    """退出文档阅读器回到章节详情页"""
+    for _ in range(4):
+        nodes = adb.ui_nodes()
+        if is_tab_detail_page(nodes):
+            return True
+        hit = None
+        for n in nodes:
+            if n["clickable"] and (n["text"] == "返回按钮" or
+                                   (n.get("res_id") or "").endswith("web_toolbar_left_action")):
+                hit = n
+                break
+        if hit is not None:
+            adb.tap(hit["cx"], hit["cy"])
+        else:
+            adb.key_back()
+        time.sleep(3.0)
+    return is_tab_detail_page(adb.ui_nodes())
+
+
+def watch_tab_courseware():
+    """处理「教学课件」标签：逐个打开可阅读课件，滑到底部，退出；.swf 等跳过"""
+    done = set()
+    for _ in range(10):
+        nodes = adb.ui_nodes()
+        files = [n for n in nodes
+                 if n["cls"] == "TextView" and n["y0"] > 520
+                 and _is_doc_name(n["text"]) and n["text"] not in done]
+        if not files:
+            break
+        f = sorted(files, key=lambda n: n["y0"])[0]
+        done.add(f["text"])
+        log(f"  📖 打开课件：{f['text']}")
+        adb.tap(f["cx"], f["cy"])
+        time.sleep(config.DOC_LOAD_SECONDS + 1.5)
+        scroll_doc_to_bottom()
+        _leave_doc_viewer()
+        time.sleep(2.5)
+    log("  ✅ 教学课件标签处理完")
+
+
+def process_tab_chapter(num, done_set):
+    """新版标签式详情页：学习目标 → 教学视频 → 教学课件；测验/自测不碰"""
+    log(f"  📑 新版标签式详情页（章节 {num}）")
+    # 1) 学习目标：点开看一眼
+    if ensure_tab("学习目标"):
+        log("  👀 学习目标：查看中")
+        time.sleep(2.0)
+
+    # 2) 教学视频（有的课程叫「视频」）
+    if ensure_tab("视频"):
+        log("  🎬 教学视频")
+        watch_tab_videos()
+    else:
+        log("  （没有教学视频标签，跳过）")
+
+    # 3) 教学课件
+    if ensure_tab("课件"):
+        log("  📄 教学课件")
+        watch_tab_courseware()
+    else:
+        log("  （没有教学课件标签，跳过）")
+
+    # 4) 本节测验 / 本章测验 / 知识拓展：不做题，不碰
+    log("  ⏭ 测验类标签按要求跳过")
+    return True
 
 
 # ---------------------------------------------------------------
@@ -737,6 +1002,10 @@ def process_chapter(num, done_set):
     重要：任务点变绿在服务端可能有延迟，所以**播完就走，不等它变绿、也不重播**。
     但要用指纹记住处理过的，否则同一个任务点会被反复重播。
     """
+    first = adb.ui_nodes()
+    if is_tab_detail_page(first):
+        return process_tab_chapter(num, done_set)
+
     state = {}          # 指纹 -> 已尝试次数（>=2 表示不再碰）
     scroll_tries = 0
 
