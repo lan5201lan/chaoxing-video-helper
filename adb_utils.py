@@ -106,20 +106,41 @@ def get_screen_size():
 
 
 def screenshot(path=None):
-    """截屏保存到本地，返回图片路径（带重试，防止 pull 到半截损坏文件）"""
+    """
+    截屏保存到本地，返回图片路径。
+    优先 `adb exec-out screencap -p` 直传（一次 adb 调用，约 0.3s）；
+    旧做法先存 /sdcard 再 pull 要 1s 左右，点画面唤出控件后经常还没来得及
+    截图控件就又自动隐藏了。直传失败再退回旧做法。
+    """
     if path is None:
         os.makedirs(config.SCREENSHOT_DIR, exist_ok=True)
         path = os.path.join(config.SCREENSHOT_DIR, "screen.png")
-    for attempt in range(3):
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    cmd = [config.ADB_PATH, "exec-out", "screencap", "-p"]
+    for _ in range(3):
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=20)
+            data = r.stdout or b""
+            if len(data) > 1024 and data[:8] == b"\x89PNG\r\n\x1a\n":
+                with open(path, "wb") as f:
+                    f.write(data)
+                if cv2.imread(path) is not None:
+                    return path
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        time.sleep(0.25)
+    # 兜底：先存 /sdcard 再 pull
+    for _ in range(2):
         run_adb("shell", "screencap", "-p", "/sdcard/screen.png")
-        time.sleep(0.3)
-        run_adb("pull", "/sdcard/screen.png", path)
         time.sleep(0.2)
-        # 验证图片可读
-        img = cv2.imread(path)
-        if img is not None:
+        run_adb("pull", "/sdcard/screen.png", path)
+        time.sleep(0.1)
+        if cv2.imread(path) is not None:
             return path
-        time.sleep(0.5)
     return path
 
 

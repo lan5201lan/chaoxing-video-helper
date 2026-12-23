@@ -449,34 +449,37 @@ def find_undone(nodes):
 # 播放器：倍速 + 等待播完
 # ---------------------------------------------------------------
 
-def controls_visible(img):
+def _looks_like_clock(text):
+    """文字里是否含 mm:ss / hh:mm:ss 形式的时间"""
+    return bool(re.search(r"\d{1,2}:\d{2}(?::\d{2})?", text or ""))
+
+
+def _controls_shown_ocr(img):
     """
-    判断播放器控件是否显示（要快、要稳，不能 OCR，否则一慢控件又自动隐藏了）。
-    实测横屏播放器控件出现时，底部进度条是一条约占 87% 屏宽的亮线：
-    在 y=0.78~0.99、x=0.06~0.93 区域里找「一行里超过 45% 的像素亮度>70」；
-    控件隐藏时整条底部是视频画面（黑板/白字），不会有横贯整行 45% 的亮线。
+    判断播放器控件是否已显示：底部时间/总时长能 OCR 出来才算。
+    （旧实现用整条底部 scale=1.5 找时间文字，字太小会认不出，误报未显示）
     """
     if img is None:
         return False
-    h, w = img.shape[:2]
-    y0, y1 = int(h * 0.78), int(h * 0.99)
-    x0, x1 = int(w * 0.06), int(w * 0.93)
-    roi = img[y0:y1, x0:x1]
-    if roi.size == 0:
+    try:
+        cur, total = _ocr_progress(img)
+    except Exception:
         return False
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    rows = (gray > 70).mean(axis=1)
-    return bool(rows.size and float(rows.max()) > 0.45)
+    return cur is not None or total is not None
+
+
+def controls_visible(img):
+    return _controls_shown_ocr(img)
 
 
 def wake_controls(max_try=4):
-    """点画面把控件唤出来，直到左下角真的出现时间文字"""
+    """点画面把控件唤出来，直到 OCR 真的看到时间/倍速文字"""
     for _ in range(max_try):
-        if controls_visible(adb.screenshot_to_cv()):
+        if _controls_shown_ocr(adb.screenshot_to_cv()):
             return True
         adb.tap_ratio(0.5, 0.35)
-        time.sleep(1.2)
-    return controls_visible(adb.screenshot_to_cv())
+        time.sleep(1.0)
+    return _controls_shown_ocr(adb.screenshot_to_cv())
 
 
 def _speed_key(text):
@@ -611,47 +614,75 @@ def _ocr_region(img, rect, scale=2):
             for t, _c, cx, cy in adb.ocr_image(big)]
 
 
+def _clock_lines(items, tol=24):
+    """把同一水平行的 OCR 片段聚在一起，每行保留 [(文本, cx), ...]"""
+    lines = []
+    for text, cx, cy in sorted(items, key=lambda t: (t[2], t[1])):
+        for ln in lines:
+            if abs(ln["cy"] - cy) <= tol:
+                ln["parts"].append((text, cx))
+                break
+        else:
+            lines.append({"cy": cy, "parts": [(text, cx)]})
+    return lines
+
+
+def _parse_clock_parts(parts):
+    """
+    同一行的若干 OCR 片段 → 秒数；没有时间返回 None。
+    实测坑：左下时间「29:41」旁边紧挨着平台图标文字「im」，旧逻辑把整行
+    拼成「29:41im」再当整体解析，永远解析失败 → 一直读不到当前时间。
+    所以先逐段单独解析，整行拼接/取子串只作为拆分数字（如 '57:' + '11'）的兜底。
+    """
+    parts = sorted(parts, key=lambda p: p[1])
+    for text, _cx in parts:
+        r = adb.read_clock([text])
+        if r:
+            return r[0][0]
+    if len(parts) > 1:
+        joined = "".join(t for t, _cx in parts)
+        r = adb.read_clock([joined])
+        if r:
+            return r[0][0]
+        # 拼接里混了别的字（'29:41' + 'im'）：从原始串里直接抠形如时间的一段
+        m = re.search(r"(?<!\d)(\d{1,2}:\d{2}(?::\d{2})?)(?!\d)", joined.upper())
+        if m:
+            r = adb.read_clock([m.group(1)])
+            if r:
+                return r[0][0]
+        # 相邻两三个片段拼起来试（时间被拆碎、中间夹了别的片段）
+        for k in range(len(parts) - 1):
+            for span in (2, 3):
+                if k + span <= len(parts):
+                    cand = "".join(t for t, _ in parts[k:k + span])
+                    r = adb.read_clock([cand])
+                    if r:
+                        return r[0][0]
+    return None
+
+
 def _read_clock_region(img, rect):
-    """
-    在指定区域里读一个时间值。
-    OCR 经常把一个时间拆成 "57:" + ":11" 两段，要把同一行的碎片拼回去再解析。
-    """
+    """在指定区域里读一个时间值"""
     items = _ocr_region(img, rect)
     if not items:
         return None
-    lines = []
-    for text, cx, cy in sorted(items, key=lambda t: t[1]):
-        for ln in lines:
-            if abs(ln["cy"] - cy) <= 24:
-                ln["parts"].append(text)
-                break
-        else:
-            lines.append({"cy": cy, "parts": [text]})
-    for ln in lines:
-        clocks = adb.read_clock(["".join(ln["parts"])])
-        if clocks:
-            return clocks[0][0]
+    for ln in _clock_lines(items, 24):
+        sec = _parse_clock_parts(ln["parts"])
+        if sec is not None:
+            return sec
     return None
 
 
 def _read_clocks_region(img, rect, scale=2):
-    """OCR 指定区域里所有时间文字，返回 [(秒数, 最左x), ...]；碎片自动拼回一行"""
+    """OCR 指定区域里所有时间文字，返回 [(秒数, 最左x), ...]"""
     items = _ocr_region(img, rect, scale=scale)
     if not items:
         return []
-    lines = []
-    for text, cx, cy in sorted(items, key=lambda t: t[1]):
-        for ln in lines:
-            if abs(ln["cy"] - cy) <= 30:
-                ln["parts"].append(text)
-                break
-        else:
-            lines.append({"cy": cy, "parts": [text], "x": cx})
     out = []
-    for ln in lines:
-        clocks = adb.read_clock(["".join(ln["parts"])])
-        if clocks:
-            out.append((clocks[0][0], ln["x"]))
+    for ln in _clock_lines(items, 30):
+        sec = _parse_clock_parts(ln["parts"])
+        if sec is not None:
+            out.append((sec, min(cx for _t, cx in ln["parts"])))
     return out
 
 
@@ -706,8 +737,9 @@ PLAYER_BOTTOM_BAND = (0.0, 1.0, 0.70, 1.00)     # 整条底部控件带（当前
 def read_progress(retry=4):
     """
     读播放器时间。读不到就点一下画面把控件唤出来再读。
-    播放器的控件会自动隐藏，所以必须带重试。
-    OCR 都读不到时再从控件树找一次；实在读不到会存一张诊断截图。
+    不再靠像素亮线判断控件显隐（亮色画面误判会导致从不点击、永远读不到）：
+    每轮 OCR 失败 → 直接点画面 → 0.7s 后立刻再读一次；控件本来显示时最多
+    被点隐藏一次，下一轮再点又会显示，因此总能读到。连读控件树和存诊断图兜底。
     """
     tried_nodes = False
     for i in range(retry):
@@ -722,15 +754,24 @@ def read_progress(retry=4):
             if cur is not None:
                 log(f"  进度从控件树读到：{cur}s/{total if total else '?'}s")
                 return cur, total
-        # 控件已经显示但没读出来时不要点（点一下反而会隐藏控件），稍等再截
-        if img is None or not controls_visible(img):
-            adb.tap_ratio(0.5, 0.35)
-            time.sleep(1.2)
+        # 没读到 → 点画面唤出控件，随后立刻再截一次（别用 tap_ratio，
+        # 它内部又截一次图，磨蹭 1s 多，控件早就自动隐藏了）
+        if img is not None:
+            hh, ww = img.shape[:2]
+            adb.tap(int(ww * 0.5), int(hh * 0.35))
         else:
-            time.sleep(0.5)
+            adb.tap_ratio(0.5, 0.35)
+        time.sleep(0.5)
+        img = adb.screenshot_to_cv()
+        if img is not None:
+            cur, total = _ocr_progress(img)
+            if cur is not None:
+                return cur, total
+        time.sleep(0.3)
     if not tried_nodes:
         cur, total = _progress_from_nodes()
         if cur is not None:
+            log(f"  进度从控件树读到：{cur}s/{total if total else '?'}s")
             return cur, total
     # 仍然读不到：存张图方便排查（只存不阻断）
     try:
@@ -760,11 +801,12 @@ def handle_quiz_and_decide(ocr):
     return False
 
 
-def wait_video_done():
-    """等视频播完，返回 True 表示正常结束"""
+def wait_video_done(retry_speed=None):
+    """等视频播完，返回 True 表示正常结束。retry_speed 非空时在第一次读到进度后补设一次倍速"""
     start = time.time()
     log("  等待视频播放完成...")
     last_cur, stall = None, 0
+    speed_retried = retry_speed is None
     while time.time() - start < config.VIDEO_MAX_WAIT:
         # 播放器自己退出了（变回竖屏）也算播完
         w, h = adb.screen_wh()
@@ -779,6 +821,14 @@ def wait_video_done():
 
         cur, total = read_progress()
         if cur is not None and total is not None:
+            if not speed_retried:
+                speed_retried = True
+                log(f"  ℹ 已读到进度，重新尝试设置倍速 {retry_speed}...")
+                apply_speed(retry_speed)
+                cur, total = read_progress()
+                if cur is None or total is None:
+                    time.sleep(config.VIDEO_POLL_INTERVAL)
+                    continue
             left = total - cur
             log(f"  进度 {cur}s/{total}s（剩余 {left}s）")
             if left <= config.VIDEO_END_MARGIN:
@@ -828,12 +878,14 @@ def apply_speed(name):
         time.sleep(1.0)
         before, _total = read_progress()
         if before is None:
+            log("  ⚠ 读不到播放时间，暂时无法确认倍速，稍后再试")
             time.sleep(2)
             continue
         t0 = time.time()
         time.sleep(9)
         after, _t2 = read_progress()
         if after is None:
+            log("  ⚠ 读不到播放时间，无法确认倍速是否生效")
             continue
         rate = (after - before) / max(1.0, time.time() - t0)
         log(f"  实测倍速 ≈ {rate:.2f}x")
@@ -842,6 +894,7 @@ def apply_speed(name):
         if rate >= 1.5:
             return True
         log("  ⚠ 倍速没吃上，再来一次")
+    log(f"  ⚠ {name} 倍速暂未确认生效（稍后会再试一次）")
     return False
 
 
@@ -901,15 +954,24 @@ def play_video(btn, speed=None):
         return False
 
     log("  已进入播放器，等视频真正开始播放...")
-    for _ in range(16):
-        cur, total = read_progress()
+    deadline = time.time() + 40
+    started, warned = False, False
+    while time.time() < deadline:
+        cur, total = read_progress(retry=2)
         if cur is not None:
             log(f"  视频已开始：{cur}s/{total if total else '?'}s")
+            started = True
             break
-        time.sleep(1.5)
+        if not warned:
+            warned = True
+            w0, h0 = adb.screen_wh()
+            log(f"  ℹ 还没读到播放时间（画面 {w0}x{h0}），点画面唤出控件后继续重试...")
+        time.sleep(1.0)
+    if not started:
+        log("  ⚠ 40s 内没读到播放时间（可能控件隐藏/画面太亮），先按已开始继续，设置倍速时会再试")
 
-    apply_speed(speed)
-    ok = wait_video_done()
+    speed_ok = apply_speed(speed)
+    ok = wait_video_done(retry_speed=(None if speed_ok else speed))
     exit_player()
     return ok
 
