@@ -166,17 +166,20 @@ def section_rows(nodes):
     返回 [{num, title, cx, cy}]，num 是进度记录的键；按屏幕 y 从上到下排序。
     """
     rows = []
+    _w, _h = adb.last_screen_size() or (1080, 2400)
+    top_bar_y = _h * 0.105          # 顶部标题栏（原 250 / 2400）
+    label_tab_y = _h * 0.26         # 标签式详情页标签栏所在高度（原 600 / 2400）
     sub_cy = [n["cy"] for n in nodes if (n.get("res_id") or "").endswith("tv_sub_index")]
     for n in nodes:
         t = n["text"]
-        if n["y0"] < 250:                                    # 标题栏（课程名也用 tv_title id）
+        if n["y0"] < top_bar_y:                              # 标题栏（课程名也用 tv_title id）
             continue
         if re.fullmatch(config.SECTION_NUM_RE, t):          # A 旧版 / C 的 tv_sub_index 编号
             rows.append({"num": t, "title": t, "cx": n["cx"], "cy": n["cy"]})
             continue
         if not (n.get("res_id") or "").endswith("tv_title"): # B 新版
             continue
-        if n["y0"] < 600 and re.match(r"^\d+\s+\S", t):
+        if n["y0"] < label_tab_y and re.match(r"^\d+\s+\S", t):
             # 标签式详情页顶部的「1 学习目标」「2 教学视频」也用 tv_title id，
             # 别把它们当成无编号章节
             continue
@@ -190,8 +193,9 @@ def section_rows(nodes):
             rows.append({"num": t, "title": t, "cx": n["cx"], "cy": n["cy"]})
 
     seen, out = set(), []
+    bucket = max(1, int(_h / 40))       # 原来 60（2400 屏），按屏高缩放
     for r in sorted(rows, key=lambda r: r["cy"]):
-        k = (r["num"], r["cy"] // 60)
+        k = (r["num"], r["cy"] // bucket)
         if k in seen:
             continue
         seen.add(k)
@@ -210,11 +214,13 @@ def _dot_cy(nodes, row):
 
 def _dot_icon(nodes, row):
     """同一行左侧最近的 tv_icon 控件（圆圈），没有就返回 None"""
+    _w, _h = adb.last_screen_size() or (1080, 2400)
+    tol = max(40, int(_h * 0.035))          # 2400 屏 ≈84px
     best = None
     for n in nodes:
         if not (n.get("res_id") or "").endswith("tv_icon"):
             continue
-        if n["x0"] < row["cx"] and abs(n["cy"] - row["cy"]) <= 80:
+        if n["x0"] < row["cx"] and abs(n["cy"] - row["cy"]) <= tol:
             if best is None or abs(n["cy"] - row["cy"]) < abs(best["cy"] - row["cy"]):
                 best = n
     return best
@@ -410,7 +416,8 @@ def classify_task(nodes, label):
     返回 ('video'|'doc'|'skip'|'unknown', 目标节点)
     """
     below = [n for n in nodes if n["y0"] > label["y1"]]
-    limit_y = label["y1"] + 1500
+    _w, _h = adb.last_screen_size() or (1080, 2400)
+    limit_y = label["y1"] + int(_h * 0.625)      # 原 1500px / 2400 屏
     for n in below:
         if n["cls"] == "TextView" and n["text"] in (
                 config.TASK_LABEL_UNDONE, config.TASK_LABEL_DONE):
@@ -781,19 +788,67 @@ TAB_PAGE_HINTS = ("学习目标", "教学视频", "教学课件", "本节测验"
 
 
 def detail_tabs(nodes):
-    """读出详情页标签栏里的标签 [{name, node, clickable}]；不是标签式页返回 []"""
-    tabs = {}
+    """
+    读出详情页标签栏里的标签 [{name, node, clickable}]；不是标签式页返回 []。
+
+    不写死标签栏的像素高度（1080x2400 上是 y≈380~530，模拟器 900x1600 上
+    只有 y≈220~300，写死必然认不出来）：改为按文字特征 + 同一水平行聚类。
+    标签节点常有内外两层（可点的 LinearLayout + 普通 TextView 同文案），
+    同名去重时优先保留 clickable 的外层，点得更准。
+    """
+    cands = []
     for n in nodes:
-        if not (380 <= n["y0"] <= 530):
-            continue
         m = re.match(r"^\d+\s*(\S{1,8})$", (n["text"] or "").strip())
         if not m:
             continue
-        name = m.group(1)
+        cands.append((m.group(1), n))
+    if len(cands) < 2:
+        return []
+
+    # 按中心 y 聚成若干水平行
+    groups = []          # [代表cy, 行高, [(name, node)]]
+    for name, n in sorted(cands, key=lambda x: x[1]["cy"]):
+        placed = False
+        for g in groups:
+            tol = max(30, g[1] * 0.6)
+            if abs(g[0] - n["cy"]) <= tol:
+                g[2].append((name, n))
+                placed = True
+                break
+        if not placed:
+            groups.append([n["cy"], max(20, n["y1"] - n["y0"]), [(name, n)]])
+
+    best = None
+    best_cnt = 0
+    for cy, hh, items in groups:
+        names = {nm for nm, _ in items}
+        if len(names) < 2:
+            continue
+        if not any(any(k in nm for k in TAB_PAGE_HINTS) for nm in names):
+            continue
+        xs = [n["cx"] for _, n in items]
+        if max(xs) - min(xs) < max(60, hh):      # 竖直排列的序号列表不算标签栏
+            continue
+        if len(names) > best_cnt:
+            best, best_cnt = items, len(names)
+    if not best:
+        return []
+
+    tabs = {}
+    for name, n in best:
         cur = tabs.get(name)
         if cur is None or (n["clickable"] and not cur["clickable"]):
             tabs[name] = {"name": name, "node": n, "clickable": n["clickable"]}
     return list(tabs.values())
+
+
+def _content_top(nodes):
+    """当前标签页内容区的起始 y（标签栏下沿之下）"""
+    tabs = detail_tabs(nodes)
+    if tabs:
+        return max(t["node"]["y1"] for t in tabs) + 5
+    _w, h = adb.last_screen_size() or (1080, 2400)
+    return int(h * 0.22)
 
 
 def is_tab_detail_page(nodes):
@@ -810,7 +865,9 @@ def ensure_tab(keyword):
     """
     for direction in ("left", "right"):
         for _ in range(5):
-            for t in detail_tabs(adb.ui_nodes()):
+            nodes = adb.ui_nodes()
+            tabs = detail_tabs(nodes)
+            for t in tabs:
                 if keyword in t["name"]:
                     if t["clickable"]:
                         adb.tap(t["node"]["cx"], t["node"]["cy"])
@@ -819,7 +876,8 @@ def ensure_tab(keyword):
                         time.sleep(0.6)      # 当前就停在这个标签上
                     return True
             w, h = adb.screen_wh()
-            y = int(h * 0.187)               # 标签栏中心高度（2400 屏≈449）
+            ys = [t["node"]["cy"] for t in tabs]
+            y = int(sum(ys) / len(ys)) if ys else int(h * 0.16)
             if direction == "left":
                 adb.swipe(int(w * 0.83), y, int(w * 0.23), y, 350)
             else:
@@ -836,9 +894,10 @@ def _same_img(a, b):
 
 def _scroll_tab_top(max_swipes=5):
     """把当前标签的内容区滑回顶部"""
+    w, h = adb.screen_wh()
     prev = adb.screenshot_to_cv()
     for _ in range(max_swipes):
-        adb.swipe(540, 900, 540, 1850, 350)
+        adb.swipe(int(w * 0.5), int(h * 0.375), int(w * 0.5), int(h * 0.77), 350)
         time.sleep(0.9)
         img = adb.screenshot_to_cv()
         if _same_img(prev, img):
@@ -848,7 +907,8 @@ def _scroll_tab_top(max_swipes=5):
 
 def _scroll_tab_down():
     """当前标签内容区向下翻一屏"""
-    adb.swipe(540, 1850, 540, 750, 400)
+    w, h = adb.screen_wh()
+    adb.swipe(int(w * 0.5), int(h * 0.77), int(w * 0.5), int(h * 0.31), 400)
     time.sleep(1.2)
 
 
@@ -861,7 +921,7 @@ def _block_fp(img, label, size=16):
         return None
     h = img.shape[0]
     y0 = min(h - 1, label["y1"] + 40)
-    y1 = min(h, y0 + 320)
+    y1 = min(h, y0 + int(h * 0.133))         # 原 320px / 2400 屏
     if y1 - y0 < 20:
         return None
     patch = cv2.cvtColor(img[y0:y1, :], cv2.COLOR_BGR2GRAY)
@@ -883,9 +943,10 @@ def watch_tab_videos():
     for _ in range(30):
         nodes = adb.ui_nodes()
         img = adb.screenshot_to_cv()
+        top = _content_top(nodes)
         undone = [n for n in nodes
                   if n["cls"] == "TextView" and n["text"] == config.TASK_LABEL_UNDONE
-                  and n["y0"] > 520]
+                  and n["y0"] > top]
         target = None
         for n in sorted(undone, key=lambda x: x["y0"]):
             fp = _block_fp(img, n)
@@ -933,7 +994,8 @@ def scroll_doc_to_bottom(max_swipes=80):
     prev = adb.screenshot_to_cv()
     same = 0
     for i in range(max_swipes):
-        adb.swipe(540, 1900, 540, 700, 350)
+        w, h = adb.screen_wh()
+        adb.swipe(int(w * 0.5), int(h * 0.79), int(w * 0.5), int(h * 0.29), 350)
         time.sleep(0.9)
         img = adb.screenshot_to_cv()
         if _same_img(prev, img):
@@ -974,8 +1036,9 @@ def watch_tab_courseware():
     done = set()
     for _ in range(10):
         nodes = adb.ui_nodes()
+        top = _content_top(nodes)
         files = [n for n in nodes
-                 if n["cls"] == "TextView" and n["y0"] > 520
+                 if n["cls"] == "TextView" and n["y0"] > top
                  and _is_doc_name(n["text"]) and n["text"] not in done]
         if not files:
             break

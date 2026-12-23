@@ -123,8 +123,12 @@ def screenshot(path=None):
     return path
 
 
+_LAST_SIZE = None
+
+
 def screenshot_to_cv():
     """截屏并返回 OpenCV 图像 (BGR)，失败返回 None"""
+    global _LAST_SIZE
     path = screenshot()
     img = cv2.imread(path)
     if img is None:
@@ -132,7 +136,14 @@ def screenshot_to_cv():
         time.sleep(0.5)
         path = screenshot()
         img = cv2.imread(path)
+    if img is not None:
+        _LAST_SIZE = (img.shape[1], img.shape[0])
     return img
+
+
+def last_screen_size():
+    """最近一次截图的实际宽高 (w,h)；还没截过图时返回 None"""
+    return _LAST_SIZE
 
 
 def tap(x, y):
