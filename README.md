@@ -41,15 +41,22 @@
 
 ## 环境要求
 
-- Windows 10 / 11
-- Python 3.8+
-- ADB（Android Debug Bridge）
+- **Windows 10 / 11 电脑**（脚本必须跑在电脑上，手机/平板不能直接运行）
+- Python 3.8+（没装也行，双击 bat 会提示怎么装；装了缺依赖会自动装）
+- ADB（Android Debug Bridge，没装 adb.exe 时 bat 会给出处理方法）
 - 运行学习通的安卓设备（真机 USB 调试，或安卓模拟器）
+
+> 手机只是"被电脑控制的设备"：脚本在电脑上跑，通过数据线指挥手机。
+> 把仓库放到手机上点 `.bat` 是跑不起来的（安卓不认识批处理文件）。
 
 ## 安装依赖
 
+**推荐什么都不装**：直接双击 `学习通刷课.bat`，它会自动找 Python、缺依赖自动 `pip install`。
+
+想手动装也可以：
+
 ```bash
-pip install rapidocr_onnxruntime opencv-python pillow numpy
+pip install -r requirements.txt
 ```
 
 > RapidOCR 基于 onnxruntime，无需 PyTorch。首次运行会自动下载中文识别模型（需联网）。
@@ -77,9 +84,27 @@ pip install rapidocr_onnxruntime opencv-python pillow numpy
 python main.py
 ```
 
-或直接双击 `学习通刷课.bat`（Windows，等价于 `一键启动.bat`，两个都能用）。
+或直接双击 `学习通刷课.bat`（Windows 一键启动：自动找 Python → 缺依赖自动装 → 自动找 adb → 检查手机连接 → 跑 `main.py`）。
+`一键启动.bat` 是兼容旧写法的转发入口，双击哪个效果都一样。
 
 按 `Ctrl+C` 可随时中断，进度已保存，下次会从断点继续。
+
+## 换一台电脑 / 换一部手机
+
+**换电脑**（比如把仓库 clone 或下载 ZIP 到另一台 Windows）：
+
+1. 整个文件夹拷过去，**不要只拷 `.py`**（`requirements.txt`、bat 都要带上）
+2. 双击 `学习通刷课.bat`：
+   - 找到 Python → 缺 `cv2 / rapidocr_onnxruntime` 会自动 `pip install -r requirements.txt`
+   - 找不到 Python → 按窗口提示装 Python（务必勾选 *Add python.exe to PATH*），装好再双击
+   - 找不到 adb → 三选一：把 `adb.exe` 放到本文件夹；或新建 `adb_path.txt` 写一行 adb 完整路径；
+     或装个模拟器（MuMu / 雷电等），脚本会自己去模拟器目录里找
+3. 手机上打开学习通停在「章节」列表页，重新双击即可
+
+**换手机**：脚本按比例点击，不绑定某一台手机；新手机只需要
+
+1. 装学习通并登录，进入课程停在「章节」列表
+2. 开开发者选项 → 打开「USB 调试」→ 插数据线 → 弹窗点「允许」
 
 ## 换另一门课程
 
@@ -131,9 +156,13 @@ python main.py
 | `main.py` | 主流程状态机 |
 | `adb_utils.py` | ADB / 截图 / OCR / 点击等底层工具 |
 | `config.py` | 所有可调参数 |
-| `一键启动.bat` | Windows 一键启动脚本（本体，含环境检测与错误提示） |
-| `学习通刷课.bat` | 双击入口，转调 `一键启动.bat`（放在桌面上用更方便） |
+| `学习通刷课.bat` | Windows 一键启动（找 Python → 装依赖 → 找 adb → 设备检测 → 跑主程序） |
+| `一键启动.bat` | 兼容旧入口，仅转发到 `学习通刷课.bat` |
+| `requirements.txt` | 依赖清单（`opencv-python` / `numpy` / `rapidocr_onnxruntime`） |
 | `progress_课程名_哈希.txt` | 每门课各自的刷课进度（断点续刷，换课互不干扰） |
+
+> 两个 `.bat` 都在 `.gitattributes` 里标记为 `-text`，以 **CRLF 换行 + GBK 编码**原样保存。
+> 改过 bat 后如果看到 `'xxx' 不是内部或外部命令`，先检查是不是被编辑器转成 LF 或 UTF-8 了。
 
 ## 已知问题
 

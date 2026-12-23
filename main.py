@@ -1069,6 +1069,16 @@ def main():
     log("学习通 自动刷课（只做橙点任务点，绝不做题）")
     log("=" * 54)
 
+    if not adb.adb_ready():
+        log("❌ 没有找到可用的 adb（安卓调试工具）")
+        log(f"   现在指向的是：{config.ADB_PATH}")
+        log("   解决办法（任选一种）：")
+        log("   1) 把 adb.exe 放到本文件夹（和 main.py 在一起）")
+        log("   2) 在本文件夹新建 adb_path.txt，写一行 adb.exe 的完整路径")
+        log("   3) 装过模拟器（MuMu / 雷电 / 夜神）的，adb.exe 就在模拟器目录里")
+        log("   4) 或下载 Android platform-tools，把它的目录加进系统 PATH")
+        sys.exit(2)
+
     devices = adb.get_devices()
     if not devices:
         log("未检测到设备，尝试连接模拟器...")

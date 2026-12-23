@@ -20,6 +20,16 @@ import config
 _reader = None
 
 
+def adb_ready():
+    """adb 是否真的能执行（换电脑后没装 adb / 路径不对时返回 False）"""
+    try:
+        r = subprocess.run([config.ADB_PATH, "version"],
+                           capture_output=True, timeout=10)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def run_adb(*args, timeout=15):
     """执行 adb 命令，返回 stdout 字符串"""
     cmd = [config.ADB_PATH] + list(args)
@@ -27,7 +37,8 @@ def run_adb(*args, timeout=15):
         r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=timeout, encoding="utf-8", errors="replace")
         return r.stdout
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        # 找不到 adb.exe 时不要把 traceback 甩给用户，返回空让上层给中文提示
         return ""
 
 

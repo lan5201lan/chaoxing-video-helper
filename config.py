@@ -55,10 +55,17 @@ def _find_adb():
         if os.path.exists(p):
             return p
     for pat in (r"D:\app\*\adb.exe", r"D:\app\*\*\adb.exe",
-                r"C:\Program Files\*\adb.exe", r"C:\adb\adb.exe"):
+                r"C:\Program Files\*\adb.exe", r"C:\adb\adb.exe",
+                r"C:\platform-tools\adb.exe", r"D:\platform-tools\adb.exe",
+                os.path.expandvars(r"%USERPROFILE%\platform-tools\adb.exe")):
         for p in glob.glob(pat):
             return p
-    # 5. 兜底用系统 PATH 的 adb
+    # 5. 系统 PATH 里的 adb（装过 Android SDK / platform-tools 的机器）
+    import shutil
+    w = shutil.which("adb")
+    if w:
+        return w
+    # 6. 兜底：交给系统去 PATH 里找（找不到时 adb_utils.adb_ready() 会返回 False）
     return "adb"
 
 ADB_PATH = _find_adb()
