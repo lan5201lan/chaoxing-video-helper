@@ -14,12 +14,8 @@ def _find_adb():
     env = os.environ.get("ADB_PATH")
     if env and os.path.exists(env):
         return env
-    # 1. 脚本同目录
     here = os.path.dirname(os.path.abspath(__file__))
-    local = os.path.join(here, "adb.exe")
-    if os.path.exists(local):
-        return local
-    # 1.1 同目录 adb_path.txt（里面写一行 adb 完整路径即可）
+    # 0.1 adb_path.txt（用户手动指定，优先级最高）
     cfg = os.path.join(here, "adb_path.txt")
     if os.path.exists(cfg):
         try:
@@ -29,6 +25,15 @@ def _find_adb():
                 return p
         except Exception:
             pass
+    # 1. 脚本同目录
+    local = os.path.join(here, "adb.exe")
+    if os.path.exists(local):
+        return local
+    # 1.05 脚本同目录 platform-tools/（压缩包已自带 adb，解压即用）
+    for base in (here, os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False) else here):
+        bundled = os.path.join(base, "platform-tools", "adb.exe")
+        if os.path.exists(bundled):
+            return bundled
     # 2. 上级 tools/platform-tools
     up = os.path.join(os.path.dirname(here), "tools", "platform-tools", "adb.exe")
     if os.path.exists(up):

@@ -13,9 +13,12 @@
 
 【适用环境】
   - Windows 10 / 11
-  - Python 3.10 ~ 3.14（需要 cv2、rapidocr_onnxruntime、numpy）
-    注意：3.15 暂时不行（onnxruntime 还没有 3.15 的安装包），
-    装 3.14 或 3.12 都可以
+  - 电脑上没有 Python 也不用管：双击「学习通刷课.bat」会自动下载
+    并安装 Python 3.12（约 26MB，需联网）
+    注意：Python 3.15 暂时不行（onnxruntime 还没有 3.15 的安装包），
+    3.10 ~ 3.14 都可以
+  - adb 已随压缩包自带（platform-tools 文件夹里，不用另外装）；
+    万一被删了，启动器也会自动下载补回来
   - 一台装了学习通的安卓设备：真机（USB 调试）或安卓模拟器
 
 
@@ -36,12 +39,15 @@
 
 
 ============================================
-  第二步：安装依赖（可跳过）
+  第二步：安装 Python / 依赖（可跳过）
 ============================================
 
-  不用手动装。第一次双击「学习通刷课.bat」时，如果缺 cv2 / rapidocr
-  它会自动执行 pip install（首次约 1~3 分钟，要联网）。
-  想手动装也可以：
+  不用手动装。第一次双击「学习通刷课.bat」时会自动处理：
+  - 电脑没有 Python：自动下载官方 Python 3.12 安装包并静默安装
+    （约 26MB，1~2 分钟，需要联网）
+  - 缺 cv2 / rapidocr：自动执行 pip install（首次约 1~3 分钟）
+  adb 不用装，压缩包里已经自带（platform-tools 文件夹）。
+  想手动装依赖也可以：
   pip install -r requirements.txt
 
 
@@ -136,12 +142,10 @@ Q: 提示「没有可用设备」？
 A: 设备没连上。检查数据线、USB 调试开关、手机上是否点了「允许」。
 
 Q: 提示「找不到 adb」/「没有找到可用的 adb（安卓调试工具）」？
-A: 任选一种：
-   1. 在脚本目录新建 adb_path.txt，里面写一行 adb.exe 的完整路径，
-      例如：D:\app\MuMuPlayer\nx_main\adb.exe
-   2. 直接把 adb.exe 复制到脚本目录（和 main.py 放一起）
-   3. 装过模拟器（MuMu/雷电/夜神）的，脚本会自己去模拟器目录找
-   4. 下载 Android platform-tools，把它加入系统 PATH
+A: 压缩包自带 platform-tools\adb.exe，正常解压不会遇到。
+   如果自己删过，重新双击「学习通刷课.bat」它会自动下载补回来；
+   也可以手动：新建 adb_path.txt 写一行 adb.exe 的完整路径，
+   或把 adb.exe、AdbWinApi.dll、AdbWinUsbApi.dll 复制到脚本目录。
 
 Q: 一直卡住不动？
 A: 按 Ctrl+C 停止再重新启动（进度已保存）。
@@ -153,11 +157,11 @@ A: 一般是 bat 文件被破坏了（换行符变成 LF 或编码变成 UTF-8�
    粘贴过内容，请重新从 GitHub 下载整个仓库，别改 bat 的保存方式。
 
 Q: 新电脑上双击 bat 打不开 / 闪退 / 说找不到 Python？
-A: 双击「学习通刷课.bat」后窗口里会写原因：
-   - 找不到 Python：去 python.org 装 3.14（或 3.12），安装时勾选
-     "Add python.exe to PATH"，装好后再双击
-   - 找不到 adb：见上面一条
-   已经装了 Python 但脚本没找到的，把 python.exe 的完整路径写进
+A: 现在不用手动装了：双击「学习通刷课.bat」时如果没检测到 Python，
+   它会自动下载官方 Python 3.12 并静默安装，装完接着装依赖。
+   只有电脑不能联网、或者下载被拦截时才会停下来提示，
+   这时按窗口里的说明手动装 Python（装时勾选 "Add python.exe to PATH"）。
+   已经装过但脚本没找到的，把 python.exe 的完整路径写进
    脚本目录的 python_path.txt（一行）即可。
 
 Q: 提示「依赖自动安装失败」，pip 报 ResolutionImpossible: onnxruntime？
@@ -168,8 +172,9 @@ A: 这是 Python 版本太新了（3.15 及以上还没有 onnxruntime 安装包
    （已经装了 3.15 不用卸载，留着也没关系）
 
 Q: 换了电脑还能用吗？
-A: 能。整个文件夹拷过去（不要只拷 .py），双击「学习通刷课.bat」，
-   Python 和依赖会自动找/自动装；手机上停在章节列表即可。
+A: 能。整个文件夹拷过去（或直接解压 zip，不要只拷 .py），双击
+   「学习通刷课.bat」：没 Python 会自动装 3.12，缺依赖会自动装，
+   adb 用包里自带的；手机上停在章节列表即可。
 
 Q: 换了一部手机还能用吗？手机直接能跑脚本吗？
 A: 手机只是被电脑控制的设备，脚本必须在 Windows 电脑上跑；

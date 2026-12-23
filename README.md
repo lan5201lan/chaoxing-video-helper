@@ -43,10 +43,11 @@
 
 - **Windows 10 / 11 电脑**（脚本必须跑在电脑上，手机/平板不能直接运行）
 - Python **3.10 ~ 3.14**（3.15 暂不支持：`onnxruntime` 还没有 3.15 的安装包）
-  - 没装也行：双击 bat 会提示怎么装；装了但缺依赖会自动 `pip install`
-  - 如果电脑上同时有多个 Python，启动器会自动挑「依赖已装好」的那个；
-    遇到 3.15 会自动尝试 `py install 3.14` 再继续
-- ADB（Android Debug Bridge，没装 adb.exe 时 bat 会给出处理方法）
+  - **没装也行**：双击 bat 会自动下载并静默安装 Python 3.12（约 26MB，需联网）
+  - 装了但缺依赖会自动 `pip install -r requirements.txt`
+  - 同时有多个 Python 时，启动器自动挑「依赖已装好」的那个；遇到 3.15 会自动 `py install 3.14`
+- ADB：**压缩包已自带** `platform-tools\adb.exe`（含两个 dll），解压即用，不用另外装；
+  万一被误删，启动器也会自动下载 Android platform-tools 补齐
 - 运行学习通的安卓设备（真机 USB 调试，或安卓模拟器）
 
 > 手机只是"被电脑控制的设备"：脚本在电脑上跑，通过数据线指挥手机。
@@ -54,7 +55,8 @@
 
 ## 安装依赖
 
-**推荐什么都不装**：直接双击 `学习通刷课.bat`，它会自动找 Python、缺依赖自动 `pip install`。
+**推荐什么都不装**：直接双击 `学习通刷课.bat`——没有 Python 会自动下载安装 3.12，
+缺依赖自动 `pip install -r requirements.txt`，adb 压缩包里已经自带。
 
 想手动装也可以：
 
@@ -87,7 +89,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-或直接双击 `学习通刷课.bat`（Windows 一键启动：自动找 Python → 缺依赖自动装 → 自动找 adb → 检查手机连接 → 跑 `main.py`）。
+或直接双击 `学习通刷课.bat`（Windows 一键启动：自动找 Python → 没有就自动下载安装 → 缺依赖自动装 → 用包内自带的 adb → 检查手机连接 → 跑 `main.py`）。
 `一键启动.bat` 是兼容旧写法的转发入口，双击哪个效果都一样。
 
 按 `Ctrl+C` 可随时中断，进度已保存，下次会从断点继续。
@@ -96,12 +98,12 @@ python main.py
 
 **换电脑**（比如把仓库 clone 或下载 ZIP 到另一台 Windows）：
 
-1. 整个文件夹拷过去，**不要只拷 `.py`**（`requirements.txt`、bat 都要带上）
-2. 双击 `学习通刷课.bat`：
-   - 找到 Python → 缺 `cv2 / rapidocr_onnxruntime` 会自动 `pip install -r requirements.txt`
-   - 找不到 Python → 按窗口提示装 Python（务必勾选 *Add python.exe to PATH*），装好再双击
-   - 找不到 adb → 三选一：把 `adb.exe` 放到本文件夹；或新建 `adb_path.txt` 写一行 adb 完整路径；
-     或装个模拟器（MuMu / 雷电等），脚本会自己去模拟器目录里找
+1. 整个文件夹拷过去（或直接解压那份 zip，**不要只拷 `.py`**——`platform-tools\`、`requirements.txt`、bat 都要带上）
+2. 双击 `学习通刷课.bat`，剩下的它自己处理：
+   - 有 Python → 缺 `cv2 / rapidocr_onnxruntime` 会自动 `pip install -r requirements.txt`
+   - **没有 Python → 自动下载 Python 3.12 官方安装包并静默安装**（约 26MB，1~2 分钟）
+   - adb → 直接用包里自带的 `platform-tools\adb.exe`；被删了会自动重新下载 platform-tools
+   - 只有当电脑完全不能联网时，才会提示手动安装办法
 3. 手机上打开学习通停在「章节」列表页，重新双击即可
 
 **换手机**：脚本按比例点击，不绑定某一台手机；新手机只需要
@@ -159,8 +161,9 @@ python main.py
 | `main.py` | 主流程状态机 |
 | `adb_utils.py` | ADB / 截图 / OCR / 点击等底层工具 |
 | `config.py` | 所有可调参数 |
-| `学习通刷课.bat` | Windows 一键启动（找 Python → 装依赖 → 找 adb → 设备检测 → 跑主程序） |
+| `学习通刷课.bat` | Windows 一键启动（找/装 Python → 装依赖 → 用自带 adb（缺了自动下载）→ 设备检测 → 跑主程序） |
 | `一键启动.bat` | 兼容旧入口，仅转发到 `学习通刷课.bat` |
+| `platform-tools/` | 自带的 adb（`adb.exe` + `AdbWinApi.dll` + `AdbWinUsbApi.dll`），解压即用 |
 | `requirements.txt` | 依赖清单（`opencv-python` / `numpy` / `rapidocr_onnxruntime`） |
 | `progress_课程名_哈希.txt` | 每门课各自的刷课进度（断点续刷，换课互不干扰） |
 

@@ -82,6 +82,8 @@ rem ============================================================
 rem  3) adb 与手机
 rem ============================================================
 echo [3/3] 检查 adb 与手机连接...
+
+:check_adb
 "%PY%" -c "import sys,os,shutil;sys.path.insert(0,os.getcwd());import config;p=config.ADB_PATH;print(p);sys.exit(0 if (os.path.isfile(p) or shutil.which(p)) else 2)" >nul 2>&1
 if errorlevel 2 goto :noadb
 
@@ -139,14 +141,37 @@ if not errorlevel 1 set "PY=%CAND%"
 exit /b 0
 
 :no_python
+if defined TRIEDPY goto :no_python_manual
+set "TRIEDPY=1"
 echo.
-echo [错误] 没有找到 Python（需要 3.10 ~ 3.14 版本）。
+echo [提示] 电脑上没有 Python，正在自动下载安装 Python 3.12
+echo        （约 26MB，需要联网，下载完会自动静默安装）
+set "PYEXE=%TEMP%\python-3.12.7-amd64.exe"
+call :download "%PYEXE%" "https://www.python.org/ftp/python/3.12.7/python-3.12.7-amd64.exe"
+if not errorlevel 1 goto :install_python
+call :download "%PYEXE%" "https://mirrors.huaweicloud.com/python/3.12.7/python-3.12.7-amd64.exe"
+if not errorlevel 1 goto :install_python
+call :download "%PYEXE%" "https://mirrors.aliyun.com/python-release/windows/python-3.12.7-amd64.exe"
+if errorlevel 1 goto :no_python_manual
+
+:install_python
+echo       下载完成，正在安装（约 1~2 分钟，请勿关闭窗口）...
+start /wait "" "%PYEXE%" /quiet InstallAllUsers=0 PrependPath=1 Include_test=0
+echo       安装完成，重新检测 Python...
+set "PY="
+set "PY_FIRST="
+goto :find_python
+
+:no_python_manual
 echo.
-echo 解决办法（二选一）：
-echo   1. 安装 Python：https://www.python.org/downloads/windows/
-echo      选 3.14 或 3.12 的 Windows installer (64-bit)，
-echo      安装时务必勾选 "Add python.exe to PATH"
-echo   2. 已经装过但这里找不到的：把 python.exe 的完整路径
+echo [错误] 自动安装 Python 没有成功（可能是没联网或被拦截）。
+echo.
+echo 手动解决（任选一种）：
+echo   1. 打开 https://www.python.org/downloads/windows/
+echo      下载 Python 3.12 的 Windows installer (64-bit)，双击安装，
+echo      第一屏务必勾选 "Add python.exe to PATH"
+echo   2. 或按 Win+R 输入 cmd 回车，执行：py install 3.14
+echo   3. 已经装过但这里找不到的：把 python.exe 的完整路径
 echo      写进本目录的 python_path.txt（一行就行）
 echo.
 echo 装好后再双击本文件，依赖会自动安装。
@@ -178,14 +203,32 @@ pause
 exit /b 1
 
 :noadb
+if defined TRIEDADB goto :noadb_manual
+set "TRIEDADB=1"
 echo.
-echo [错误] 没有找到 adb.exe（安卓调试工具）。
+echo [提示] 没有找到 adb.exe，正在自动下载 Android platform-tools
+echo        （约 8MB，需要联网，下载完自动解压到本目录）
+set "ADBZIP=%TEMP%\platform-tools-latest-windows.zip"
+call :download "%ADBZIP%" "https://dl.google.com/android/repository/platform-tools-latest-windows.zip"
+if errorlevel 1 goto :noadb_manual
+echo       下载完成，正在解压...
+set "DL_URL=%ADBZIP%"
+set "DL_TARGET=%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try{Expand-Archive -LiteralPath $env:DL_URL -DestinationPath $env:DL_TARGET -Force; exit 0}catch{exit 1}" >nul 2>&1
+if exist "%~dp0platform-tools\adb.exe" goto :check_adb
+goto :noadb_manual
+
+:noadb_manual
 echo.
-echo 解决办法（任选一种）：
-echo   1. 把 adb.exe 复制到本文件夹（和 main.py 放一起）
+echo [错误] 自动下载 adb 没有成功（可能是没联网或被拦截）。
+echo.
+echo 手动解决（任选一种）：
+echo   1. 把 adb.exe、AdbWinApi.dll、AdbWinUsbApi.dll 复制到本文件夹
+echo      （和 main.py 放一起），或放进本目录的 platform-tools 子目录
 echo   2. 在本文件夹新建 adb_path.txt，里面写 adb.exe 的完整路径
 echo   3. 装过模拟器（MuMu、雷电、夜神等）的，adb.exe 一般在模拟器安装目录里
-echo   4. 或下载 Android platform-tools 并把它所在目录加入 PATH
+echo   4. 从 https://developer.android.com/tools/releases/platform-tools
+echo      下载 platform-tools，解压后把目录加入 PATH
 echo.
 pause
 exit /b 1
@@ -199,4 +242,21 @@ echo 若提示找不到 onnxruntime 的安装包，多半是 Python 版本太新，
 echo 请换装 Python 3.14 或 3.12（安装时勾选 Add python.exe to PATH）。
 echo.
 pause
+exit /b 1
+
+rem ============================================================
+rem  子程序：下载文件
+rem    call :download "目标文件" "URL"
+rem    先试 curl（Win10 1803+ 自带），没有再退回 PowerShell
+rem    成功 errorlevel=0，失败 errorlevel=1
+rem ============================================================
+:download
+set "DL_TARGET=%~1"
+set "DL_URL=%~2"
+if exist "%DL_TARGET%" del /f /q "%DL_TARGET%" >nul 2>&1
+curl -L --fail --silent --show-error --connect-timeout 15 --max-time 600 -o "%DL_TARGET%" "%DL_URL%" >nul 2>&1
+if not errorlevel 1 if exist "%DL_TARGET%" exit /b 0
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try{[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -Uri $env:DL_URL -OutFile $env:DL_TARGET -UseBasicParsing; exit 0}catch{exit 1}" >nul 2>&1
+if not errorlevel 1 if exist "%DL_TARGET%" exit /b 0
+if exist "%DL_TARGET%" del /f /q "%DL_TARGET%" >nul 2>&1
 exit /b 1

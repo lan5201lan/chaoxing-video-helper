@@ -1,6 +1,10 @@
 # 批处理必须以 CRLF + 原样字节保存，否则换电脑 clone 后 cmd 会报“不是内部或外部命令”
 *.bat -text
 
+# adb 等二进制文件原样保存
+*.exe binary
+*.dll binary
+
 # 说明文档统一 UTF-8/LF 即可
 *.md text
 *.txt text
