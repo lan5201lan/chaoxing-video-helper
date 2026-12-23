@@ -204,11 +204,20 @@ def _dot_cy(nodes, row):
     取样用的 y。新版布局里标题折成两行时，标题中心会偏离左侧圆圈一截，
     所以优先用同一行 tv_icon（圆圈本身）的中心来采样。
     """
-    icons = [n for n in nodes if (n.get("res_id") or "").endswith("tv_icon")]
-    for ic in icons:
-        if ic["x0"] < row["cx"] and abs(ic["cy"] - row["cy"]) <= 80:
-            return ic["cy"]
-    return row["cy"]
+    ic = _dot_icon(nodes, row)
+    return ic["cy"] if ic else row["cy"]
+
+
+def _dot_icon(nodes, row):
+    """同一行左侧最近的 tv_icon 控件（圆圈），没有就返回 None"""
+    best = None
+    for n in nodes:
+        if not (n.get("res_id") or "").endswith("tv_icon"):
+            continue
+        if n["x0"] < row["cx"] and abs(n["cy"] - row["cy"]) <= 80:
+            if best is None or abs(n["cy"] - row["cy"]) < abs(best["cy"] - row["cy"]):
+                best = n
+    return best
 
 
 def is_list_page(nodes):
@@ -234,7 +243,9 @@ def scan_sections(img, nodes):
     """扫描当前屏可见的章节，附带圆点颜色"""
     secs = []
     for r in section_rows(nodes):
-        color = adb.sample_dot_color(img, _dot_cy(nodes, r))
+        ic = _dot_icon(nodes, r)
+        box = (ic["x0"], ic["y0"], ic["x1"], ic["y1"]) if ic else None
+        color = adb.sample_dot_color(img, _dot_cy(nodes, r), box=box, row_cx=r["cx"])
         secs.append({"num": r["num"], "title": r["title"],
                      "cx": r["cx"], "cy": r["cy"], "color": color})
     secs.sort(key=lambda s: s["cy"])
@@ -273,10 +284,18 @@ def find_next_target(done, max_scroll=40):
         if not orange and not green and not diag_saved:
             # 整屏一个橙点/绿点都没认出来：多半是圆点颜色没采到（分辨率/布局差异）
             diag_saved = True
+            icons = sum(1 for n in nodes if (n.get("res_id") or "").endswith("tv_icon"))
+            note = f"圆点控件 {icons} 个"
+            if img is not None:
+                ih, iw = img.shape[:2]
+                if nodes and (max(n["x1"] for n in nodes) > iw * 1.05 or
+                              max(n["y1"] for n in nodes) > ih * 1.05):
+                    note += f"，但控件坐标({max(n['x1'] for n in nodes)}x{max(n['y1'] for n in nodes)})"
+                    note += f" 与截图({iw}x{ih})不匹配"
             try:
                 p = os.path.join(config.SCREENSHOT_DIR, "diag_no_color.png")
                 cv2.imwrite(p, img)
-                log(f"   ⚠ 这一屏没认出橙点/绿点，截图存到：{p}")
+                log(f"   ⚠ 这一屏没认出橙点/绿点（{note}），截图存到：{p}")
             except Exception:
                 pass
         target = pick_target(secs, done)

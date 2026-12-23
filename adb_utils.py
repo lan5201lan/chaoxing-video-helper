@@ -402,19 +402,37 @@ def _hsv_color(hsv, mask):
     return "other"
 
 
-def sample_dot_color(img, cy):
+def sample_dot_color(img, cy, box=None, row_cx=None):
     """
     在章节行左侧采样圆点颜色。
     返回 'orange'（有任务点要做）/ 'green'（已完成）/ 'none'（灰点，无任务点）
 
-    固定窄窗按 1080x2400 实测校准；不同机型（如小米 17T 的 1.5K 屏）边距/DP
-    不一样，窄窗可能一个彩色像素都采不到 → 全部判成 none → 脚本以为整门课
-    没有橙点章节，一屏屏往下滚。所以窄窗没采到时，再在整行左侧更宽的
-    区域里自动找圆点兜底（高度限制在半行以内，避免串到上下相邻行）。
+    三层取色，越靠前越准：
+    1. box：控件树里同一行 tv_icon（圆圈本身）的 bounds。模拟器/高分屏/横屏小窗
+       里学习通左边距和手机完全不同，按比例猜 x 经常猜空，直接用控件坐标最稳。
+    2. 固定窄窗（按 1080x2400 校准）
+    3. 兜底：行左侧更宽区域（最多到标题中心 / 0.45w），上下限制在半行内
     """
     if img is None:
         return "none"
     h, w = img.shape[:2]
+
+    # 1) 圆点控件边界
+    if box:
+        bx0, by0, bx1, by1 = box
+        if 0 <= bx0 < bx1 <= w and 0 <= by0 < by1 <= h:
+            pad = max(4, (bx1 - bx0) // 4)
+            x0, x1 = max(0, bx0 - pad), min(w, bx1 + pad)
+            y0, y1 = max(0, by0 - pad), min(h, by1 + pad)
+            patch = img[y0:y1, x0:x1]
+            if patch.size:
+                hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+                mask = ((hsv[:, :, 1] > config.DOT_SAT_MIN) &
+                        (hsv[:, :, 2] > config.DOT_VAL_MIN))
+                # 圆圈里有白色数字，彩色像素比整圆小些，30 个就够判色
+                if int(mask.sum()) >= 30:
+                    return _hsv_color(hsv, mask)
+
     x0 = int(w * config.DOT_ROI_X_RATIO[0])
     x1 = int(w * config.DOT_ROI_X_RATIO[1])
     half = max(int(h * config.DOT_ROI_HALF_H_RATIO), 24)
@@ -426,8 +444,11 @@ def sample_dot_color(img, cy):
         if int(mask.sum()) >= config.DOT_MIN_PIXELS:
             return _hsv_color(hsv, mask)
 
-    # 兜底：固定窄窗没采到 → 行左侧 0 ~ 0.32w、上下 ±0.030h 内找彩色圆点
+    # 兜底：行左侧 0 ~ 0.32w（若标题中心更靠右则放宽到标题中心，最多 0.45w）
     wide_x1 = int(w * 0.32)
+    if row_cx:
+        wide_x1 = max(wide_x1, min(int(w * 0.45), int(row_cx)))
+    wide_x1 = min(wide_x1, w)
     wide_half = max(half, int(h * 0.030))
     wy0, wy1 = max(0, cy - wide_half), min(h, cy + wide_half)
     wide = img[wy0:wy1, 0:wide_x1]
