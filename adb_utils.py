@@ -510,16 +510,18 @@ def tap_ratio(xr, yr):
 
 def read_clock(texts):
     """
-    从一组文本里解析播放时间，支持 mm:ss 和 h:mm:ss。
-    OCR 常把 1 认成 T/I/l/|、把 0 认成 O，这里先做纠错再解析。
+    从一组文本里解析播放时间，支持 mm:ss、h:mm:ss，以及超过 99 分钟时
+    有些播放器显示成「105:48」（三位数当分钟）。
+    OCR 常把数字认错，这里先做纠错再解析；全角冒号也兼容。
     返回 [(秒数, 原文), ...]
     """
     out = []
     for t in texts:
-        t = (t or "").strip().upper()
+        t = (t or "").strip().upper().replace("：", ":")
         t = (t.replace("T", "1").replace("I", "1").replace("L", "1")
-              .replace("|", "1").replace("O", "0").replace("B", "8"))
-        m = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", t)
+              .replace("|", "1").replace("O", "0").replace("B", "8")
+              .replace("S", "5").replace("Z", "2"))
+        m = re.fullmatch(r"(\d{1,3}):(\d{2})(?::(\d{2}))?", t)
         if not m:
             continue
         if m.group(3) is None:

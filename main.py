@@ -601,8 +601,12 @@ SPEED_BTN_REGION = (0.900, 1.000, 0.900, 0.995)    # 右下角"倍速"按钮
 SPEED_MENU_REGION = (0.760, 1.000, 0.020, 1.000)   # 点开后弹出的竖排倍速菜单
 
 
-def _ocr_region(img, rect, scale=2):
-    """在指定区域做 OCR，返回 [(文本, 屏幕cx, 屏幕cy)]"""
+def _ocr_region(img, rect, scale=2, enhance=False):
+    """
+    在指定区域做 OCR，返回 [(文本, 屏幕cx, 屏幕cy)]。
+    enhance=True：转灰度 + CLAHE 增强对比（白底 PPT 视频上的白色小时间文字
+    直接 OCR 经常认不出）。四周留 16px 边，避免文字贴边被裁掉。
+    """
     h, w = img.shape[:2]
     x0, x1, y0, y1 = rect
     ox, oy = int(w * x0), int(h * y0)
@@ -610,8 +614,14 @@ def _ocr_region(img, rect, scale=2):
     if crop.size == 0:
         return []
     big = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-    return [(t, ox + cx / scale, oy + cy / scale)
-            for t, _c, cx, cy in adb.ocr_image(big)]
+    if enhance:
+        gray = cv2.cvtColor(big, cv2.COLOR_BGR2GRAY)
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        big = cv2.cvtColor(clahe.apply(gray), cv2.COLOR_GRAY2BGR)
+    pad = 16
+    big2 = cv2.copyMakeBorder(big, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+    return [(t, ox + (cx - pad) / scale, oy + (cy - pad) / scale)
+            for t, _c, cx, cy in adb.ocr_image(big2)]
 
 
 def _clock_lines(items, tol=24):
@@ -661,29 +671,70 @@ def _parse_clock_parts(parts):
     return None
 
 
-def _read_clock_region(img, rect):
-    """在指定区域里读一个时间值"""
-    items = _ocr_region(img, rect)
-    if not items:
-        return None
-    for ln in _clock_lines(items, 24):
-        sec = _parse_clock_parts(ln["parts"])
-        if sec is not None:
-            return sec
-    return None
+def _clocks_in_text(text):
+    """从一段 OCR 文字里抠出所有时间子串 → [秒]。兼容 '29:41im'、'1:0S:48'"""
+    t = (text or "").upper().replace("：", ":")
+    out = []
+    for m in re.finditer(r"(?<!\d)(\d{1,3}:\d{2}(?::\d{2})?)(?![\d:])", t):
+        for sec, _raw in adb.read_clock([m.group(1)]):
+            if sec <= 8 * 3600:
+                out.append(sec)
+    if not out:
+        # 数字被 OCR 认错（O/0、S/5、B/8…）时整体兜底纠错
+        for sec, _raw in adb.read_clock([t]):
+            if sec <= 8 * 3600:
+                out.append(sec)
+    return out
 
 
-def _read_clocks_region(img, rect, scale=2):
-    """OCR 指定区域里所有时间文字，返回 [(秒数, 最左x), ...]"""
-    items = _ocr_region(img, rect, scale=scale)
+def _all_clocks(img, rect, scale=2, enhance=False):
+    """OCR 区域里所有时间 → [(秒, cx, cy)]；同一行多个时间 / 拆碎的数字都能拼出来"""
+    items = _ocr_region(img, rect, scale=scale, enhance=enhance)
     if not items:
         return []
     out = []
     for ln in _clock_lines(items, 30):
-        sec = _parse_clock_parts(ln["parts"])
-        if sec is not None:
-            out.append((sec, min(cx for _t, cx in ln["parts"])))
-    return out
+        parts = sorted(ln["parts"], key=lambda p: p[1])
+        for text, cx in parts:
+            for sec in _clocks_in_text(text):
+                out.append((sec, cx, ln["cy"]))
+        if len(parts) > 1:
+            for sec in _clocks_in_text("".join(t for t, _ in parts)):
+                out.append((sec, parts[0][1], ln["cy"]))
+            for k in range(len(parts) - 1):
+                for span in (2, 3):
+                    if k + span <= len(parts):
+                        cand = "".join(t for t, _ in parts[k:k + span])
+                        for sec, _raw in adb.read_clock([cand]):
+                            out.append((sec, parts[k][1], ln["cy"]))
+    seen, uniq = set(), []
+    for sec, cx, cy in out:
+        key = (sec, int(round(cx / 14)), int(round(cy / 24)))
+        if key not in seen:
+            seen.add(key)
+            uniq.append((sec, cx, cy))
+    return uniq
+
+
+def _read_clock_region(img, rect, scale=2):
+    """在指定区域里读一个时间值。普通 OCR 读不到时换增强图（白底白字/小字）再读"""
+    for enh, sc in ((False, scale), (True, max(scale, 3))):
+        items = _ocr_region(img, rect, scale=sc, enhance=enh)
+        if not items:
+            continue
+        for ln in _clock_lines(items, 24):
+            sec = _parse_clock_parts(ln["parts"])
+            if sec is None:
+                got = _clocks_in_text("".join(t for t, _ in ln["parts"]))
+                sec = got[0] if got else None
+            if sec is not None:
+                return sec
+    return None
+
+
+def _read_clocks_region(img, rect, scale=2):
+    """OCR 指定区域里所有时间 → [(秒, cx, cy)]"""
+    return _all_clocks(img, rect, scale=scale)
 
 
 def _progress_from_nodes():
@@ -694,9 +745,10 @@ def _progress_from_nodes():
         return None, None
     clocks = []
     for n in nodes:
-        for sec, _raw in adb.read_clock([n["text"]]):
-            if sec <= 6 * 3600:
-                clocks.append((sec, n["cx"], n["cy"]))
+        for txt in (n.get("text"), n.get("desc")):
+            for sec, _raw in adb.read_clock([txt]):
+                if sec <= 8 * 3600:
+                    clocks.append((sec, n["cx"], n["cy"]))
     if not clocks:
         return None, None
     clocks.sort(key=lambda c: c[1])
@@ -707,31 +759,84 @@ def _progress_from_nodes():
     return cur, total
 
 
+TIME_RIGHT_WIDE = (0.780, 1.000, 0.700, 1.000)   # 右下大块（总时长位置各播放器略有差异）
+PLAYER_BOTTOM_BAND = (0.0, 1.000, 0.700, 1.000)   # 整条底部控件带（当前时间~进度~总时长~倍速）
+_FULL_FRAME_TRIED = False     # 全屏 OCR 找总时长：整轮运行只试一次，避免一直慢
+_NODE_TOTAL_TRIED = False     # 从控件树补总时长：整轮运行只试一次
+
+
 def _ocr_progress(img):
-    """读 (当前时间, 总时长)。左边是当前、右边是总，各自独立读，互不干扰。"""
+    """
+    读 (当前时间, 总时长)。左边是当前、右边是总，各自独立读。
+    总时长读不到时依次尝试：标准区域 → 右下大区域（普通 / 增强对比 × 2x/3x）
+    → 整条底部控件带；候选不要求一定在屏幕最右侧，取「最大且 >= 当前时间」的值。
+    （另一台雷电上时间可读但总时长读不到：不同课程画面右下是白底 PPT 白字，
+      小区域 OCR 认不出，或者总时长位置/字体尺寸和标定不一样）
+    """
     cur = _read_clock_region(img, TIME_LEFT_REGION)
     total = _read_clock_region(img, TIME_RIGHT_REGION)
-    if cur is not None and total is not None and total < cur:
-        total = None
+    max_sec = 8 * 3600
+
+    if total is None:
+        for scale, enh in ((2, False), (3, False), (2, True), (3, True)):
+            clk = _all_clocks(img, TIME_RIGHT_WIDE, scale=scale, enhance=enh)
+            vals = [sc for sc, cx, cy in clk
+                    if sc <= max_sec and (cur is None or sc >= cur)]
+            if vals:
+                total = max(vals)
+                break
+
     if cur is None or total is None:
-        # 兜底：模拟器分辨率/播放器布局和手机不同，固定小区域可能裁空；
-        # 改为整条底部控件带放大 3 倍再找时间文字，并按 x 位置区分左右：
-        # 左边 45% 屏宽以内才算「当前时间」，右边 55% 以外才算「总时长」，
-        # 避免只读到右边总时长时把它当成当前时间（曾导致进度 3948s 这种误读）
-        clocks = _read_clocks_region(img, PLAYER_BOTTOM_BAND, scale=3)
+        clocks = []
+        for scale, enh in ((3, False), (2, True), (2, False), (3, True)):
+            clocks = _all_clocks(img, PLAYER_BOTTOM_BAND, scale=scale, enhance=enh)
+            if clocks:
+                break
+        w = img.shape[1]
+        if cur is None:
+            left = [sc for sc, cx, cy in clocks if cx < w * 0.45 and sc <= max_sec]
+            if left:
+                cur = min(left)
+        if total is None:
+            if cur is not None:
+                # 当前时间已知：底部带里必须「严格大于当前时间」才可能是总时长，
+                # 否则会把左下角当前时间自己当成总时长（曾出现 1781s/1781s）
+                cand = [sc for sc, cx, cy in clocks if sc <= max_sec and sc > cur]
+            else:
+                cand = [sc for sc, cx, cy in clocks
+                        if sc <= max_sec and cx > w * 0.55]
+            if cand:
+                total = max(cand)
+    # 最后兜底：极少数播放器把总时长放在别处（不在底部），对整屏做一次 OCR，
+    # 取右半边最大且不小于当前时间的时间；整轮只试一次
+    global _FULL_FRAME_TRIED
+    if total is None and cur is not None and not _FULL_FRAME_TRIED:
+        _FULL_FRAME_TRIED = True
         ww = img.shape[1]
-        left = [sc for sc, cx in clocks if sc <= 6 * 3600 and cx < ww * 0.45]
-        right = [sc for sc, cx in clocks if sc <= 6 * 3600 and cx > ww * 0.55]
-        if cur is None and left:
-            cur = min(left)
-        if total is None and right:
-            total = max(right)
+        for sc, cx, cy in _all_clocks(img, (0.0, 1.0, 0.0, 1.0), scale=1):
+            if cx > ww * 0.55 and sc <= max_sec and sc > cur:
+                if total is None or sc > total:
+                    total = sc
     if cur is not None and total is not None and total < cur:
         total = None
     return cur, total
 
 
-PLAYER_BOTTOM_BAND = (0.0, 1.0, 0.70, 1.00)     # 整条底部控件带（当前时间~进度~总时长~倍速）
+_NOTOTAL_SAVED = False
+
+
+def _note_missing_total(img):
+    """读到当前时间但总时长一直读不到：存一张诊断图并提示一次（每轮运行只提示一次）"""
+    global _NOTOTAL_SAVED
+    if _NOTOTAL_SAVED:
+        return
+    _NOTOTAL_SAVED = True
+    try:
+        p = os.path.join(config.SCREENSHOT_DIR, "diag_nototal.png")
+        cv2.imwrite(p, img)
+        log(f"  ℹ 读到当前时间但没读到总时长，已存截图：{p}")
+    except Exception:
+        pass
 
 
 def read_progress(retry=4):
@@ -741,12 +846,20 @@ def read_progress(retry=4):
     每轮 OCR 失败 → 直接点画面 → 0.7s 后立刻再读一次；控件本来显示时最多
     被点隐藏一次，下一轮再点又会显示，因此总能读到。连读控件树和存诊断图兜底。
     """
+    global _NODE_TOTAL_TRIED
     tried_nodes = False
     for i in range(retry):
         img = adb.screenshot_to_cv()
         if img is not None:
             cur, total = _ocr_progress(img)
             if cur is not None:
+                if total is None and not _NODE_TOTAL_TRIED:
+                    _NODE_TOTAL_TRIED = True
+                    _cur2, _tot2 = _progress_from_nodes()
+                    if _tot2 is not None and _tot2 >= cur:
+                        total = _tot2
+                if total is None:
+                    _note_missing_total(img)
                 return cur, total
         if i >= 1 and not tried_nodes:
             tried_nodes = True
@@ -766,6 +879,8 @@ def read_progress(retry=4):
         if img is not None:
             cur, total = _ocr_progress(img)
             if cur is not None:
+                if total is None:
+                    _note_missing_total(img)
                 return cur, total
         time.sleep(0.3)
     if not tried_nodes:
@@ -801,8 +916,26 @@ def handle_quiz_and_decide(ocr):
     return False
 
 
+VIDEO_END_MARKERS = ("重播", "重新播放", "再播一次", "再次播放", "播放完成", "已播完", "视频播完")
+
+
+def _video_end_marker(ocr_items):
+    """OCR 里是否出现「重播/重新播放/播放完成」等视频结束标志"""
+    for item in ocr_items:
+        text = item[0] if isinstance(item, (tuple, list)) else str(item)
+        t = (text or "").replace(" ", "")
+        if any(k in t for k in VIDEO_END_MARKERS):
+            return True
+    return False
+
+
 def wait_video_done(retry_speed=None):
-    """等视频播完，返回 True 表示正常结束。retry_speed 非空时在第一次读到进度后补设一次倍速"""
+    """
+    等视频播完，返回 True 表示正常结束。
+    retry_speed 非空时在第一次读到当前时间后补设一次倍速（总时长读不到时也照试）。
+    总时长一直读不到时也能结束：检测「重播/重新播放」等播放结束标志；
+    播放器自动退出；或当前时间连续 3 次不前进。
+    """
     start = time.time()
     log("  等待视频播放完成...")
     last_cur, stall = None, 0
@@ -816,19 +949,22 @@ def wait_video_done(retry_speed=None):
 
         img = adb.screenshot_to_cv()
         if img is not None:
-            if not handle_quiz_and_decide(adb.ocr_image(img)):
+            ocr_items = adb.ocr_image(img)
+            if not handle_quiz_and_decide(ocr_items):
                 return False
+            if _video_end_marker(ocr_items):
+                log("  ✅ 检测到播放结束标志（重播/播放完成），按播完处理")
+                time.sleep(2)
+                return True
 
         cur, total = read_progress()
+        if cur is not None and not speed_retried:
+            speed_retried = True
+            log(f"  ℹ 已读到进度，重新尝试设置倍速 {retry_speed}...")
+            apply_speed(retry_speed)
+            cur, total = read_progress()
+
         if cur is not None and total is not None:
-            if not speed_retried:
-                speed_retried = True
-                log(f"  ℹ 已读到进度，重新尝试设置倍速 {retry_speed}...")
-                apply_speed(retry_speed)
-                cur, total = read_progress()
-                if cur is None or total is None:
-                    time.sleep(config.VIDEO_POLL_INTERVAL)
-                    continue
             left = total - cur
             log(f"  进度 {cur}s/{total}s（剩余 {left}s）")
             if left <= config.VIDEO_END_MARGIN:
@@ -836,11 +972,11 @@ def wait_video_done(retry_speed=None):
                 time.sleep(2)
                 return True
         elif cur is not None:
-            log(f"  进度 {cur}s/未知（总时长没读到）")
+            log(f"  进度 {cur}s/未知（总时长没读到；按结束标志/自动退出/进度停住判定播完）")
         else:
             log("  读不到进度，继续等")
 
-        # 兜底：总时长读不到时，当前时间连续几次不前进，就当已经播完
+        # 兜底：当前时间连续 3 次不前进（总时长读不到时也能收尾），按播完处理
         if cur is not None and cur == last_cur:
             stall += 1
             if stall >= 3:
