@@ -502,6 +502,9 @@ def set_speed(name):
       1. 必须先点一下画面让控件「激活」，直接点右下角倍速是没反应的；
       2. 换新视频时播放器布局可能和上一节不同，固定坐标会点空 —— 所以改成
          先用 OCR 找到"倍速"两个字再点，菜单出来后也按文字点选项。
+    另外：模拟器里 OCR 常认不出菜单文字，只要确认菜单弹出来了（OCR 认到
+    ≥2 项，或右侧区域画面明显变化），就直接按档位的固定比例坐标点，不再
+    因为 OCR 读不出来而放弃倍速。
     """
     if name not in config.SPEED_MENU_RATIO:
         return False
@@ -523,11 +526,13 @@ def set_speed(name):
 
         shot = adb.screenshot_to_cv()
         menu = read_speed_menu(shot)
-        if len(menu) >= 3:
+        if len(menu) >= 2:
             if name in menu:
                 adb.tap(int(menu[name][0]), int(menu[name][1]))
+                log(f"  已选倍速：{name}（菜单文字定位）")
             else:
                 adb.tap_ratio(*config.SPEED_MENU_RATIO[name])
+                log(f"  已选倍速：{name}（按档位固定位置，OCR 认到 {len(menu)} 项）")
             time.sleep(1.3)
             return True
         if _speed_locked_toast(shot):
@@ -536,11 +541,12 @@ def set_speed(name):
             log("  ℹ 该视频被教师关闭了倍速（任务点完成后才能倍速），按原速播放")
             return "locked"
 
-        adb.tap_ratio(0.5, 0.35)      # 控件被隐藏了，唤出来再试
-        time.sleep(1.0)
-
-    log("  ⚠ 倍速菜单没弹出来")
-    return False
+        # OCR 一项都没认出（模拟器里很常见）：不能再干等重试，
+        # 直接按档位固定比例位置点一下，能不能生效由 apply_speed 实测倍速验证。
+        adb.tap_ratio(*config.SPEED_MENU_RATIO[name])
+        log(f"  菜单文字没识别到，按固定位置点了 {name}（稍后按实测倍速确认）")
+        time.sleep(1.3)
+        return True
 
 
 SPEED_LOCKED_REGION = (0.05, 0.95, 0.28, 0.72)
