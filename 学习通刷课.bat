@@ -48,6 +48,15 @@ if not defined PY if exist "%ProgramFiles%\Python" for /d %%D in ("%ProgramFiles
 if not defined PY if exist "C:\" for /d %%D in ("C:\Python*") do if not defined PY if exist "%%~fD\python.exe" set "PY=%%~fD\python.exe"
 if not defined PY if exist "%LOCALAPPDATA%\Python" for /d %%D in ("%LOCALAPPDATA%\Python\pythoncore-*") do if not defined PY if exist "%%~fD\python.exe" set "PY=%%~fD\python.exe"
 if not defined PY if exist "%LOCALAPPDATA%\Python\bin\python.exe" set "PY=%LOCALAPPDATA%\Python\bin\python.exe"
+rem Anaconda / Miniconda 里的 python 也能用
+if not defined PY if exist "%USERPROFILE%\anaconda3\python.exe" set "PY=%USERPROFILE%\anaconda3\python.exe"
+if not defined PY if exist "%USERPROFILE%\miniconda3\python.exe" set "PY=%USERPROFILE%\miniconda3\python.exe"
+if not defined PY if exist "%LOCALAPPDATA%\anaconda3\python.exe" set "PY=%LOCALAPPDATA%\anaconda3\python.exe"
+if not defined PY if exist "%LOCALAPPDATA%\miniconda3\python.exe" set "PY=%LOCALAPPDATA%\miniconda3\python.exe"
+if not defined PY if exist "C://ProgramData//anaconda3//python.exe" set "PY=C://ProgramData//anaconda3//python.exe"
+if not defined PY if exist "C://ProgramData//miniconda3//python.exe" set "PY=C://ProgramData//miniconda3//python.exe"
+rem 绿色版 / scoop / 手动解压的 python 目录：本目录 python\python.exe 已经找过，再找 python3\
+if not defined PY if exist "%~dp0python3\python.exe" set "PY=%~dp0python3\python.exe"
 
 if not defined PY goto :no_python
 
