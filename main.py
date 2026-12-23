@@ -451,17 +451,22 @@ def find_undone(nodes):
 
 def controls_visible(img):
     """
-    判断播放器控件是否显示。
-    只盯左下角时间文字那一小块，阈值调高，避免被视频画面里的白色内容骗到。
+    判断播放器控件是否显示（要快、要稳，不能 OCR，否则一慢控件又自动隐藏了）。
+    实测横屏播放器控件出现时，底部进度条是一条约占 87% 屏宽的亮线：
+    在 y=0.78~0.99、x=0.06~0.93 区域里找「一行里超过 45% 的像素亮度>70」；
+    控件隐藏时整条底部是视频画面（黑板/白字），不会有横贯整行 45% 的亮线。
     """
     if img is None:
         return False
     h, w = img.shape[:2]
-    roi = img[int(h * 0.875):int(h * 0.935), int(w * 0.065):int(w * 0.115)]
+    y0, y1 = int(h * 0.78), int(h * 0.99)
+    x0, x1 = int(w * 0.06), int(w * 0.93)
+    roi = img[y0:y1, x0:x1]
     if roi.size == 0:
         return False
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    return int((gray > 200).sum()) > 150
+    rows = (gray > 70).mean(axis=1)
+    return bool(rows.size and float(rows.max()) > 0.45)
 
 
 def wake_controls(max_try=4):
@@ -495,6 +500,28 @@ def read_speed_menu(img):
     return found
 
 
+def _is_169(img):
+    """横屏画面是不是 16:9 及更方的比例（雷电等模拟器）；20:9 手机会返回 False"""
+    if img is None:
+        return False
+    h, w = img.shape[:2]
+    return w > h and (w / float(h)) < 1.9
+
+
+def _speed_btn_pos(img):
+    if _is_169(img):
+        return getattr(config, "PLAYER_SPEED_BTN_RATIO_169", config.PLAYER_SPEED_BTN_RATIO)
+    return config.PLAYER_SPEED_BTN_RATIO
+
+
+def _speed_menu_pos(name, img):
+    if _is_169(img):
+        m = getattr(config, "SPEED_MENU_RATIO_169", None)
+        if m and name in m:
+            return m[name]
+    return config.SPEED_MENU_RATIO[name]
+
+
 def set_speed(name):
     """
     切换倍速。
@@ -521,7 +548,7 @@ def set_speed(name):
         if btn:
             adb.tap(int(btn[0]), int(btn[1]))
         else:
-            adb.tap_ratio(*config.PLAYER_SPEED_BTN_RATIO)
+            adb.tap_ratio(*_speed_btn_pos(img))
         time.sleep(1.5)
 
         shot = adb.screenshot_to_cv()
@@ -531,7 +558,7 @@ def set_speed(name):
                 adb.tap(int(menu[name][0]), int(menu[name][1]))
                 log(f"  已选倍速：{name}（菜单文字定位）")
             else:
-                adb.tap_ratio(*config.SPEED_MENU_RATIO[name])
+                adb.tap_ratio(*_speed_menu_pos(name, shot))
                 log(f"  已选倍速：{name}（按档位固定位置，OCR 认到 {len(menu)} 项）")
             time.sleep(1.3)
             return True
@@ -543,7 +570,7 @@ def set_speed(name):
 
         # OCR 一项都没认出（模拟器里很常见）：不能再干等重试，
         # 直接按档位固定比例位置点一下，能不能生效由 apply_speed 实测倍速验证。
-        adb.tap_ratio(*config.SPEED_MENU_RATIO[name])
+        adb.tap_ratio(*_speed_menu_pos(name, shot))
         log(f"  菜单文字没识别到，按固定位置点了 {name}（稍后按实测倍速确认）")
         time.sleep(1.3)
         return True
@@ -565,10 +592,10 @@ def _speed_locked_toast(img):
 # 播放器时间文字位置（相对横屏宽高）。实测要点：
 #  1. 上下必须留出留白，裁得太贴边 OCR 直接识别失败
 #  2. 右下角总时长和"倍速"按钮是上下叠着放的，所以纵向范围要卡在按钮之上
-TIME_LEFT_REGION = (0.030, 0.140, 0.790, 0.860)    # 左下：当前播放时间
-TIME_RIGHT_REGION = (0.875, 0.990, 0.790, 0.860)   # 右下：视频总时长
-SPEED_BTN_REGION = (0.900, 0.999, 0.880, 0.960)    # 右下角"倍速"按钮
-SPEED_MENU_REGION = (0.780, 0.990, 0.020, 0.980)   # 点开后弹出的竖排倍速菜单
+TIME_LEFT_REGION = (0.015, 0.150, 0.770, 0.930)    # 左下：当前播放时间（兼容 16:9/20:9）
+TIME_RIGHT_REGION = (0.860, 0.995, 0.770, 0.930)   # 右下：视频总时长
+SPEED_BTN_REGION = (0.900, 1.000, 0.900, 0.995)    # 右下角"倍速"按钮
+SPEED_MENU_REGION = (0.760, 1.000, 0.020, 1.000)   # 点开后弹出的竖排倍速菜单
 
 
 def _ocr_region(img, rect, scale=2):
@@ -655,19 +682,25 @@ def _ocr_progress(img):
     total = _read_clock_region(img, TIME_RIGHT_REGION)
     if cur is not None and total is not None and total < cur:
         total = None
-    if cur is None:
+    if cur is None or total is None:
         # 兜底：模拟器分辨率/播放器布局和手机不同，固定小区域可能裁空；
-        # 改为整条底部控件带放大 3 倍再找时间文字
+        # 改为整条底部控件带放大 3 倍再找时间文字，并按 x 位置区分左右：
+        # 左边 45% 屏宽以内才算「当前时间」，右边 55% 以外才算「总时长」，
+        # 避免只读到右边总时长时把它当成当前时间（曾导致进度 3948s 这种误读）
         clocks = _read_clocks_region(img, PLAYER_BOTTOM_BAND, scale=3)
-        secs = sorted(s for s, _x in clocks if s <= 6 * 3600)
-        if secs:
-            cur = secs[0]
-            if total is None and len(secs) >= 2:
-                total = secs[-1]
+        ww = img.shape[1]
+        left = [sc for sc, cx in clocks if sc <= 6 * 3600 and cx < ww * 0.45]
+        right = [sc for sc, cx in clocks if sc <= 6 * 3600 and cx > ww * 0.55]
+        if cur is None and left:
+            cur = min(left)
+        if total is None and right:
+            total = max(right)
+    if cur is not None and total is not None and total < cur:
+        total = None
     return cur, total
 
 
-PLAYER_BOTTOM_BAND = (0.0, 1.0, 0.70, 0.96)     # 整条底部控件带（当前时间~进度~总时长~倍速）
+PLAYER_BOTTOM_BAND = (0.0, 1.0, 0.70, 1.00)     # 整条底部控件带（当前时间~进度~总时长~倍速）
 
 
 def read_progress(retry=4):
@@ -689,8 +722,12 @@ def read_progress(retry=4):
             if cur is not None:
                 log(f"  进度从控件树读到：{cur}s/{total if total else '?'}s")
                 return cur, total
-        adb.tap_ratio(0.5, 0.35)
-        time.sleep(1.3)
+        # 控件已经显示但没读出来时不要点（点一下反而会隐藏控件），稍等再截
+        if img is None or not controls_visible(img):
+            adb.tap_ratio(0.5, 0.35)
+            time.sleep(1.2)
+        else:
+            time.sleep(0.5)
     if not tried_nodes:
         cur, total = _progress_from_nodes()
         if cur is not None:
@@ -808,18 +845,58 @@ def apply_speed(name):
     return False
 
 
+def _expand_portrait_player():
+    """
+    有的模拟器（实测雷电 1080x1920）里学习通视频先以竖屏小窗播放：
+    视频在前半屏，控件横排在上半屏，右侧有个全屏展开按钮。点它才会切成
+    横屏全屏播放器。用 OCR 找那一行的总时长文字，再点它右边一点的位置。
+    返回 True 表示已尝试点击（是否横屏由调用方复查）。
+    """
+    adb.tap_ratio(0.5, 0.16)          # 点视频区域唤出控件
+    time.sleep(0.9)
+    img = adb.screenshot_to_cv()
+    if img is None:
+        return False
+    h, w = img.shape[:2]
+    clocks = []
+    for text, cx, cy in _ocr_region(img, (0.0, 1.0, 0.05, 0.34), scale=2):
+        if adb.read_clock([text]):
+            clocks.append((cx, cy, text))
+    if clocks:
+        clocks.sort(key=lambda c: c[0])
+        cx, cy, _t = clocks[-1]       # 最右的时间 = 总时长
+        y = cy
+        x = min(w - 3, int(cx + w * 0.055))
+        log(f"  竖屏播放器：点全屏展开 @({x},{int(y)})")
+        adb.tap(x, int(y))
+        return True
+    # OCR 没认出时间：按实测比例兜底点右下角展开图标
+    x, y = int(w * 0.955), int(h * 0.172)
+    log(f"  竖屏播放器（未读到时间）：尝试点全屏展开 @({x},{y})")
+    adb.tap(x, y)
+    return True
+
+
 def play_video(btn, speed=None):
     """播放一个视频任务点"""
     speed = speed or config.TARGET_SPEED
     adb.tap(btn["cx"], btn["cy"])
     time.sleep(3.5)
 
-    for _ in range(10):
+    for _ in range(8):
         w, h = adb.screen_wh()
         if w > h:
             break
         time.sleep(1.5)
-    else:
+    if w <= h:
+        # 竖屏小窗播放器（模拟器常见）：点全屏展开，等它转成横屏
+        _expand_portrait_player()
+        for _ in range(10):
+            time.sleep(1.5)
+            w, h = adb.screen_wh()
+            if w > h:
+                break
+    if w <= h:
         log("  ⚠ 没能进入横屏播放")
         return False
 
