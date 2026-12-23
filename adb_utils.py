@@ -396,6 +396,7 @@ def ui_nodes(retries=2):
                 "x0": x0, "y0": y0, "x1": x1, "y1": y1,
                 "cx": (x0 + x1) // 2, "cy": (y0 + y1) // 2,
                 "clickable": n.get("clickable") == "true",
+                "selected": n.get("selected") == "true",
             })
         return nodes
     return []

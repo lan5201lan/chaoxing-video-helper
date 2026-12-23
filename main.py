@@ -869,14 +869,18 @@ def ensure_tab(keyword):
             tabs = detail_tabs(nodes)
             for t in tabs:
                 if keyword in t["name"]:
+                    nd = t["node"]
                     # 不能靠 clickable 判断「是不是当前标签」：有的模拟器/ROM 里
                     # 选中和未选中的标签都报 clickable=false，之前据此跳过点击，
                     # 结果人还停在「学习目标」页却以为已经切到「教学视频」了。
                     # 统一直接点，点当前标签也无害。
-                    adb.tap(t["node"]["cx"], t["node"]["cy"])
-                    log(f"  👉 点击标签：{t['name']}")
+                    log(f"  👉 点击标签：{t['name']} @({nd['cx']},{nd['cy']})")
+                    adb.tap(nd["cx"], nd["cy"])
                     time.sleep(3.0)
                     return True
+            if tabs:
+                log("  当前标签：" + " / ".join(
+                    f"{t['name']}{'*' if t['node'].get('selected') else ''}" for t in tabs))
             w, h = adb.screen_wh()
             ys = [t["node"]["cy"] for t in tabs]
             y = int(sum(ys) / len(ys)) if ys else int(h * 0.16)
@@ -956,6 +960,21 @@ def watch_tab_videos():
         if not said:
             said = True
             log(f"  ℹ 教学视频页：未完成任务点 {len(undone)} 个，已完成 {done_cnt} 个")
+            if not undone and not done_cnt:
+                # 一个任务点都没读到：把当前页面存图+存控件文字，方便排查
+                # （多半是标签没切过去，或模拟器里这块内容是 WebView 读不到控件）
+                try:
+                    cv2.imwrite(os.path.join(config.SCREENSHOT_DIR,
+                                             "diag_video_tab.png"), img)
+                except Exception:
+                    pass
+                texts = []
+                for n in nodes:
+                    if n["y0"] > top and n["text"] and n["text"] not in texts:
+                        texts.append(n["text"])
+                log("  ⚠ 视频页没读到任何任务点，当前页文字：" +
+                    " | ".join(texts[:12]))
+                log("     截图已存到 screenshots\\diag_video_tab.png")
         target = None
         for n in sorted(undone, key=lambda x: x["y0"]):
             fp = _block_fp(img, n)
@@ -1065,6 +1084,9 @@ def watch_tab_courseware():
 def process_tab_chapter(num, done_set):
     """新版标签式详情页：学习目标 → 教学视频 → 教学课件；测验/自测不碰"""
     log(f"  📑 新版标签式详情页（章节 {num}）")
+    _tabs = detail_tabs(adb.ui_nodes())
+    if _tabs:
+        log("  识别到标签：" + " / ".join(t["name"] for t in _tabs))
     # 1) 学习目标：点开看一眼
     if ensure_tab("学习目标"):
         log("  👀 学习目标：查看中")
@@ -1169,7 +1191,7 @@ def process_chapter(num, done_set):
 
 def main():
     log("=" * 54)
-    log("学习通 自动刷课（只做橙点任务点，绝不做题）")
+    log(f"学习通 自动刷课（只做橙点任务点，绝不做题）  版本 {config.VERSION}")
     log("=" * 54)
 
     if not adb.adb_ready():
