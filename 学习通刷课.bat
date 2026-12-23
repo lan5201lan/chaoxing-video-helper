@@ -88,15 +88,19 @@ echo [3/3] 检查 adb 与手机连接...
 if errorlevel 2 goto :noadb
 
 :check_device
-"%PY%" -c "import sys,os;sys.path.insert(0,os.getcwd());import adb_utils;sys.exit(0 if adb_utils.get_devices() else 1)" >nul 2>&1
+"%PY%" -c "import sys,os;sys.path.insert(0,os.getcwd());import adb_utils;sys.exit(0 if adb_utils.auto_connect_emulator() else 1)" >nul 2>&1
 if errorlevel 1 (
     echo.
     echo ==============================================
-    echo   [警告] 没检测到手机
+    echo   [警告] 没检测到手机或模拟器
     echo ==============================================
-    echo   1. 数据线插好了吗（要能传文件的那种线）
-    echo   2. 手机开了 USB 调试、并点了允许吗
-    echo   3. 手机上的学习通停在【章节列表页】吗
+    echo   用手机：
+    echo     1. 数据线插好了吗（要能传文件的那种线）
+    echo     2. 手机开了 USB 调试、并点了允许吗
+    echo   用模拟器（MuMu/雷电/夜神/蓝叠等）：
+    echo     1. 模拟器要先启动，并开启 ADB 调试
+    echo     2. 脚本会自动尝试常见模拟器端口 5555/7555/16384 等
+    echo   3. 学习通要停在【章节列表页】
     echo.
     echo   弄好后按任意键重新检测；按 Ctrl+C 退出。
     pause >nul
@@ -104,7 +108,6 @@ if errorlevel 1 (
     echo.
     goto :check_device
 )
-
 echo.
 echo 脚本运行期间请不要碰手机、不要拔数据线。
 echo 要停止：关闭本窗口，或按 Ctrl+C。
