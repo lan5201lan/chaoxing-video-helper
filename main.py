@@ -869,11 +869,13 @@ def ensure_tab(keyword):
             tabs = detail_tabs(nodes)
             for t in tabs:
                 if keyword in t["name"]:
-                    if t["clickable"]:
-                        adb.tap(t["node"]["cx"], t["node"]["cy"])
-                        time.sleep(3.0)
-                    else:
-                        time.sleep(0.6)      # 当前就停在这个标签上
+                    # 不能靠 clickable 判断「是不是当前标签」：有的模拟器/ROM 里
+                    # 选中和未选中的标签都报 clickable=false，之前据此跳过点击，
+                    # 结果人还停在「学习目标」页却以为已经切到「教学视频」了。
+                    # 统一直接点，点当前标签也无害。
+                    adb.tap(t["node"]["cx"], t["node"]["cy"])
+                    log(f"  👉 点击标签：{t['name']}")
+                    time.sleep(3.0)
                     return True
             w, h = adb.screen_wh()
             ys = [t["node"]["cy"] for t in tabs]
@@ -940,13 +942,20 @@ def watch_tab_videos():
     tried = []            # 已经处理过的视频块指纹
     img = adb.screenshot_to_cv()
     still = 0
+    said = False
     for _ in range(30):
         nodes = adb.ui_nodes()
         img = adb.screenshot_to_cv()
         top = _content_top(nodes)
         undone = [n for n in nodes
-                  if n["cls"] == "TextView" and n["text"] == config.TASK_LABEL_UNDONE
+                  if (n["text"] == config.TASK_LABEL_UNDONE or
+                      ("任务点" in n["text"] and "已完成" not in n["text"]))
                   and n["y0"] > top]
+        done_cnt = sum(1 for n in nodes
+                       if n["text"] == config.TASK_LABEL_DONE and n["y0"] > top)
+        if not said:
+            said = True
+            log(f"  ℹ 教学视频页：未完成任务点 {len(undone)} 个，已完成 {done_cnt} 个")
         target = None
         for n in sorted(undone, key=lambda x: x["y0"]):
             fp = _block_fp(img, n)
