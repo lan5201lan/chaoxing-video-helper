@@ -147,6 +147,12 @@ A: 压缩包自带 platform-tools\adb.exe，正常解压不会遇到。
    也可以手动：新建 adb_path.txt 写一行 adb.exe 的完整路径，
    或把 adb.exe、AdbWinApi.dll、AdbWinUsbApi.dll 复制到脚本目录。
 
+Q: 换了手机（比如小米 17T）后，一直提示「本屏没有待做章节，向下滚动」？
+A: 这是脚本没认出章节左侧的橙点。不同机型分辨率/边距不一样，
+   新版已经改成自动在整行左侧找圆点；日志里现在会逐行打印颜色
+   （例如 1.1=orange  1.2=green）。如果还是认不出，它会把当时的
+   屏幕存到 screenshots\diag_no_color.png，把它和窗口日志一起发我。
+
 Q: 一直卡住不动？
 A: 按 Ctrl+C 停止再重新启动（进度已保存）。
 

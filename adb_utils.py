@@ -354,8 +354,12 @@ def ui_nodes(retries=2):
     """
     local = os.path.join(config.SCREENSHOT_DIR, "ui_dump.xml")
     os.makedirs(config.SCREENSHOT_DIR, exist_ok=True)
-    for _ in range(retries + 1):
-        out = run_adb("shell", "uiautomator", "dump", "/sdcard/ui_dump.xml", timeout=25)
+    for attempt in range(retries + 1):
+        # 某些 ROM（小米 HyperOS 等）默认 dump 偶尔会失败，换 --compressed 再试
+        args = ["shell", "uiautomator", "dump", "/sdcard/ui_dump.xml"]
+        if attempt % 2 == 1:
+            args = ["shell", "uiautomator", "dump", "--compressed", "/sdcard/ui_dump.xml"]
+        out = run_adb(*args, timeout=25)
         if "dumped" not in (out or "").lower():
             time.sleep(0.8)
             continue
@@ -386,26 +390,8 @@ def ui_nodes(retries=2):
     return []
 
 
-def sample_dot_color(img, cy):
-    """
-    在章节行左侧采样圆点颜色。
-    返回 'orange'（有任务点要做）/ 'green'（已完成）/ 'none'（灰点，无任务点）
-    实测：橙 H=16 S=181 V=255，绿 H=77 S=246 V=208，灰点区域高饱和像素为 0
-    """
-    if img is None:
-        return "none"
-    h, w = img.shape[:2]
-    x0 = int(w * config.DOT_ROI_X_RATIO[0])
-    x1 = int(w * config.DOT_ROI_X_RATIO[1])
-    half = int(h * config.DOT_ROI_HALF_H_RATIO)
-    y0, y1 = max(0, cy - half), min(h, cy + half)
-    patch = img[y0:y1, x0:x1]
-    if patch.size == 0:
-        return "none"
-    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
-    mask = (hsv[:, :, 1] > config.DOT_SAT_MIN) & (hsv[:, :, 2] > config.DOT_VAL_MIN)
-    if int(mask.sum()) < config.DOT_MIN_PIXELS:
-        return "none"
+def _hsv_color(hsv, mask):
+    """按掩码内高饱和像素的平均色相判断圆点颜色"""
     hue = float(hsv[:, :, 0][mask].mean())
     lo, hi = config.DOT_ORANGE_H
     if lo <= hue <= hi:
@@ -414,6 +400,43 @@ def sample_dot_color(img, cy):
     if lo <= hue <= hi:
         return "green"
     return "other"
+
+
+def sample_dot_color(img, cy):
+    """
+    在章节行左侧采样圆点颜色。
+    返回 'orange'（有任务点要做）/ 'green'（已完成）/ 'none'（灰点，无任务点）
+
+    固定窄窗按 1080x2400 实测校准；不同机型（如小米 17T 的 1.5K 屏）边距/DP
+    不一样，窄窗可能一个彩色像素都采不到 → 全部判成 none → 脚本以为整门课
+    没有橙点章节，一屏屏往下滚。所以窄窗没采到时，再在整行左侧更宽的
+    区域里自动找圆点兜底（高度限制在半行以内，避免串到上下相邻行）。
+    """
+    if img is None:
+        return "none"
+    h, w = img.shape[:2]
+    x0 = int(w * config.DOT_ROI_X_RATIO[0])
+    x1 = int(w * config.DOT_ROI_X_RATIO[1])
+    half = max(int(h * config.DOT_ROI_HALF_H_RATIO), 24)
+    y0, y1 = max(0, cy - half), min(h, cy + half)
+    patch = img[y0:y1, x0:x1]
+    if patch.size:
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        mask = (hsv[:, :, 1] > config.DOT_SAT_MIN) & (hsv[:, :, 2] > config.DOT_VAL_MIN)
+        if int(mask.sum()) >= config.DOT_MIN_PIXELS:
+            return _hsv_color(hsv, mask)
+
+    # 兜底：固定窄窗没采到 → 行左侧 0 ~ 0.32w、上下 ±0.030h 内找彩色圆点
+    wide_x1 = int(w * 0.32)
+    wide_half = max(half, int(h * 0.030))
+    wy0, wy1 = max(0, cy - wide_half), min(h, cy + wide_half)
+    wide = img[wy0:wy1, 0:wide_x1]
+    if wide.size:
+        hsv = cv2.cvtColor(wide, cv2.COLOR_BGR2HSV)
+        mask = (hsv[:, :, 1] > config.DOT_SAT_MIN) & (hsv[:, :, 2] > config.DOT_VAL_MIN)
+        if int(mask.sum()) >= config.DOT_MIN_PIXELS:
+            return _hsv_color(hsv, mask)
+    return "none"
 
 
 def screen_wh():

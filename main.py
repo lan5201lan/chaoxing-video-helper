@@ -258,6 +258,7 @@ def find_next_target(done, max_scroll=40):
     """
     scroll_to_top()
     prev = None
+    diag_saved = False
     for _ in range(max_scroll):
         nodes = adb.ui_nodes()
         if not is_list_page(nodes):
@@ -267,6 +268,17 @@ def find_next_target(done, max_scroll=40):
         orange = [s for s in secs if s["color"] == "orange"]
         green = [s for s in secs if s["color"] == "green"]
         log(f"本屏章节 {len(secs)} 个：橙 {len(orange)} 绿 {len(green)}")
+        if secs:
+            log("   " + "  ".join(f"{s['num']}={s['color']}" for s in secs))
+        if not orange and not green and not diag_saved:
+            # 整屏一个橙点/绿点都没认出来：多半是圆点颜色没采到（分辨率/布局差异）
+            diag_saved = True
+            try:
+                p = os.path.join(config.SCREENSHOT_DIR, "diag_no_color.png")
+                cv2.imwrite(p, img)
+                log(f"   ⚠ 这一屏没认出橙点/绿点，截图存到：{p}")
+            except Exception:
+                pass
         target = pick_target(secs, done)
         if target:
             return target
@@ -1110,6 +1122,11 @@ def main():
     try:
         while True:
             nodes = adb.ui_nodes()
+            if not nodes:
+                # 控件树读不到时绝不能当"不在列表页"去按返回，那会把 App 越退越远
+                log("⚠ 读不到界面控件（uiautomator dump 失败），稍等重试...")
+                time.sleep(3)
+                continue
             if not is_list_page(nodes):
                 why = looks_logged_out(nodes)
                 if why:
