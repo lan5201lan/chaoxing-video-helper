@@ -13,7 +13,9 @@
 
 【适用环境】
   - Windows 10 / 11
-  - Python 3.8+（需要 cv2、rapidocr_onnxruntime、numpy）
+  - Python 3.10 ~ 3.14（需要 cv2、rapidocr_onnxruntime、numpy）
+    注意：3.15 暂时不行（onnxruntime 还没有 3.15 的安装包），
+    装 3.14 或 3.12 都可以
   - 一台装了学习通的安卓设备：真机（USB 调试）或安卓模拟器
 
 
@@ -152,11 +154,18 @@ A: 一般是 bat 文件被破坏了（换行符变成 LF 或编码变成 UTF-8�
 
 Q: 新电脑上双击 bat 打不开 / 闪退 / 说找不到 Python？
 A: 双击「学习通刷课.bat」后窗口里会写原因：
-   - 找不到 Python：去 python.org 装 3.10+，安装时勾选
+   - 找不到 Python：去 python.org 装 3.14（或 3.12），安装时勾选
      "Add python.exe to PATH"，装好后再双击
    - 找不到 adb：见上面一条
    已经装了 Python 但脚本没找到的，把 python.exe 的完整路径写进
    脚本目录的 python_path.txt（一行）即可。
+
+Q: 提示「依赖自动安装失败」，pip 报 ResolutionImpossible: onnxruntime？
+A: 这是 Python 版本太新了（3.15 及以上还没有 onnxruntime 安装包）。
+   启动器遇到 3.15 会自动尝试安装 3.14；若没装上，手动执行：
+     py install 3.14
+   装好后再双击「学习通刷课.bat」，它会自动优先用 3.14。
+   （已经装了 3.15 不用卸载，留着也没关系）
 
 Q: 换了电脑还能用吗？
 A: 能。整个文件夹拷过去（不要只拷 .py），双击「学习通刷课.bat」，
