@@ -607,30 +607,102 @@ def _read_clock_region(img, rect):
     return None
 
 
+def _read_clocks_region(img, rect, scale=2):
+    """OCR 指定区域里所有时间文字，返回 [(秒数, 最左x), ...]；碎片自动拼回一行"""
+    items = _ocr_region(img, rect, scale=scale)
+    if not items:
+        return []
+    lines = []
+    for text, cx, cy in sorted(items, key=lambda t: t[1]):
+        for ln in lines:
+            if abs(ln["cy"] - cy) <= 30:
+                ln["parts"].append(text)
+                break
+        else:
+            lines.append({"cy": cy, "parts": [text], "x": cx})
+    out = []
+    for ln in lines:
+        clocks = adb.read_clock(["".join(ln["parts"])])
+        if clocks:
+            out.append((clocks[0][0], ln["x"]))
+    return out
+
+
+def _progress_from_nodes():
+    """兜底：从控件树（uiautomator）里找播放器时间文字"""
+    try:
+        nodes = adb.ui_nodes()
+    except Exception:
+        return None, None
+    clocks = []
+    for n in nodes:
+        for sec, _raw in adb.read_clock([n["text"]]):
+            if sec <= 6 * 3600:
+                clocks.append((sec, n["cx"], n["cy"]))
+    if not clocks:
+        return None, None
+    clocks.sort(key=lambda c: c[1])
+    cur = clocks[0][0]
+    total = max(c[0] for c in clocks[1:]) if len(clocks) > 1 else None
+    if total is not None and total < cur:
+        total = None
+    return cur, total
+
+
 def _ocr_progress(img):
     """读 (当前时间, 总时长)。左边是当前、右边是总，各自独立读，互不干扰。"""
     cur = _read_clock_region(img, TIME_LEFT_REGION)
     total = _read_clock_region(img, TIME_RIGHT_REGION)
     if cur is not None and total is not None and total < cur:
         total = None
+    if cur is None:
+        # 兜底：模拟器分辨率/播放器布局和手机不同，固定小区域可能裁空；
+        # 改为整条底部控件带放大 3 倍再找时间文字
+        clocks = _read_clocks_region(img, PLAYER_BOTTOM_BAND, scale=3)
+        secs = sorted(s for s, _x in clocks if s <= 6 * 3600)
+        if secs:
+            cur = secs[0]
+            if total is None and len(secs) >= 2:
+                total = secs[-1]
     return cur, total
+
+
+PLAYER_BOTTOM_BAND = (0.0, 1.0, 0.70, 0.96)     # 整条底部控件带（当前时间~进度~总时长~倍速）
 
 
 def read_progress(retry=4):
     """
     读播放器时间。读不到就点一下画面把控件唤出来再读。
     播放器的控件会自动隐藏，所以必须带重试。
+    OCR 都读不到时再从控件树找一次；实在读不到会存一张诊断截图。
     """
-    for _ in range(retry):
+    tried_nodes = False
+    for i in range(retry):
         img = adb.screenshot_to_cv()
-        if img is None:
-            time.sleep(1)
-            continue
-        cur, total = _ocr_progress(img)
-        if cur is not None:
-            return cur, total
+        if img is not None:
+            cur, total = _ocr_progress(img)
+            if cur is not None:
+                return cur, total
+        if i >= 1 and not tried_nodes:
+            tried_nodes = True
+            cur, total = _progress_from_nodes()
+            if cur is not None:
+                log(f"  进度从控件树读到：{cur}s/{total if total else '?'}s")
+                return cur, total
         adb.tap_ratio(0.5, 0.35)
         time.sleep(1.3)
+    if not tried_nodes:
+        cur, total = _progress_from_nodes()
+        if cur is not None:
+            return cur, total
+    # 仍然读不到：存张图方便排查（只存不阻断）
+    try:
+        img = adb.screenshot_to_cv()
+        if img is not None:
+            p = os.path.join(config.SCREENSHOT_DIR, "diag_progress.png")
+            cv2.imwrite(p, img)
+    except Exception:
+        pass
     return None, None
 
 
