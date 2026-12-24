@@ -410,12 +410,15 @@ def back_to_list(max_try=4):
 # 详情页：任务点识别
 # ---------------------------------------------------------------
 
-def classify_task(nodes, label):
-    """
-    判断某个未完成任务点（label）下面是什么类型
-    返回 ('video'|'doc'|'skip'|'unknown', 目标节点)
-    """
+def _node_words(n):
+    """节点的文字+描述（小写），兼容把按钮文字写在 content-desc 的控件"""
+    return ((n.get("text") or "") + " " + (n.get("desc") or "")).lower()
+
+
+def _task_area(nodes, label):
+    """取「任务点」标签下方、下一个任务点标签之前的那块区域里的节点"""
     below = [n for n in nodes if n["y0"] > label["y1"]]
+    below.sort(key=lambda n: n["y0"])
     _w, _h = adb.last_screen_size() or (1080, 2400)
     limit_y = label["y1"] + int(_h * 0.625)      # 原 1500px / 2400 屏
     for n in below:
@@ -424,10 +427,27 @@ def classify_task(nodes, label):
             if n["y0"] < limit_y:
                 limit_y = n["y0"]
             break
-    area = [n for n in below if n["y0"] < limit_y]
+    return [n for n in below if n["y0"] < limit_y]
 
+
+def classify_task(nodes, label):
+    """
+    判断某个未完成任务点（label）下面是什么类型
+    返回 ('video'|'doc'|'skip'|'unknown', 目标节点)
+    """
+    _w, _h = adb.last_screen_size() or (1080, 2400)
+    area = _task_area(nodes, label)
+
+    # 1) 只要文字/描述里写着「播放」就当播放按钮——新版学习通里播放三角
+    #    可能是 ImageView / View 甚至 content-desc="播放"，不再一定是 Button；
+    #    以前只认 Button 会一直「认不出播放按钮」。
     for n in area:
-        if n["cls"] == "Button" and "播放" in n["text"]:
+        if "播放" in _node_words(n):
+            return "video", n
+    # 2) 写着「视频」的可点节点 / 视频容器
+    for n in area:
+        if "视频" in _node_words(n) and (
+                n.get("clickable") or n.get("cls") in ("VideoView", "SurfaceView")):
             return "video", n
     for n in area:
         t = (n["text"] or "").lower()
@@ -436,7 +456,58 @@ def classify_task(nodes, label):
     for n in area:
         if any(k in (n["text"] or "") for k in config.SKIP_TASK_KEYWORDS):
             return "skip", n
+    # 3) 兜底：标签下方那块最大的可点区域（新 UI 的视频封面卡片，中央白色 ▶）
+    cands = []
+    for n in area:
+        if not n.get("clickable"):
+            continue
+        nw, nh = n["x1"] - n["x0"], n["y1"] - n["y0"]
+        if nw >= _w * 0.30 and nh >= _h * 0.08:
+            cands.append(n)
+    if cands:
+        return "video", max(cands, key=lambda n: (n["x1"] - n["x0"]) * (n["y1"] - n["y0"]))
     return "unknown", None
+
+
+def _guess_video_btn(img, label, area):
+    """
+    认不出播放按钮时的最后兜底：
+    - 先在任务点区域里 OCR「播放 / 开始 / 点击 / ▶」字样，点它；
+    - 再不行就点这块区域的正中（视频封面卡片本身一般就是可点的）。
+    返回 ({"cx","cy"}, 说明) 或 (None, 说明)
+    """
+    w, h = (img.shape[1], img.shape[0]) if img is not None else ((adb.last_screen_size() or (1080, 2400))[::-1])
+    y0 = max(0, label["y1"] + 4)
+    if area:
+        y1 = max(n["y1"] for n in area)
+    else:
+        y1 = min(h, label["y1"] + int(h * 0.45))
+    y0r, y1r = y0 / h, min(1.0, (y1 + int(h * 0.02)) / h)
+    if img is not None and y1r > y0r:
+        for rect in ((0.0, 1.0, y0r, y1r),):
+            for enhance in (False, True):
+                try:
+                    items = _ocr_region(img, rect, scale=2, enhance=enhance)
+                except Exception:
+                    items = []
+                for t, cx, cy in items:
+                    tt = t.replace("▶", "▶").replace("►", "▶").strip()
+                    if any(k in tt for k in ("播放", "开始", "点击", "▶")):
+                        return {"cx": int(cx), "cy": int(cy)}, f"OCR 看到「{tt}」"
+    if y1 - y0 >= 40:
+        cy = int(y0 + (y1 - y0) * 0.55)
+        return {"cx": int(w * 0.5), "cy": cy}, f"按视频封面区域居中点击 ({int(w*0.5)},{cy})"
+    return None, "任务点下方没找到可点的视频区域"
+
+
+def _dump_task_area(nodes, label, area):
+    """认不出时把这块区域的控件打印出来，方便排查（也方便反馈给我看结构）"""
+    log(f"   区域控件 {len(area)} 个：")
+    for n in area[:10]:
+        t = (n.get("text") or "")[:16]
+        d = (n.get("desc") or "")[:12]
+        log(f"     {n['cls']:<14} y={n['y0']}~{n['y1']} click={int(bool(n.get('clickable')))} "
+            f"text={t!r} desc={d!r}")
 
 
 def find_undone(nodes):
@@ -1346,7 +1417,23 @@ def watch_tab_videos():
             elif kind == "skip":
                 log("  ⏭ 测验类任务点，跳过")
             else:
-                log("  ⚠ 认不出这个任务点的播放按钮，跳过")
+                # 新版界面播放三角可能只是视频封面上的图标（控件树里没有「播放」二字）。
+                # 先 OCR 找「播放/开始」文字，再不行直接点视频封面中心。
+                area = _task_area(nodes, label)
+                guess, note = _guess_video_btn(img, label, area)
+                if guess is not None:
+                    log(f"  ℹ 没找到写着「播放」的按钮（{note}），改按视频封面直接点播")
+                    ok = play_video(guess, config.TARGET_SPEED)
+                    log("  ✅ 视频播完，继续找下一个" if ok else "  ⚠ 视频没播成，跳过这个")
+                else:
+                    log(f"  ⚠ 认不出这个任务点的播放按钮（{note}），跳过")
+                    _dump_task_area(nodes, label, area)
+                    try:
+                        cv2.imwrite(os.path.join(config.SCREENSHOT_DIR,
+                                                 "diag_unknown_play.png"), img)
+                        log("     截图已存到 screenshots\\diag_unknown_play.png")
+                    except Exception:
+                        pass
             time.sleep(1.5)
             still = 0
             continue
