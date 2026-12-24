@@ -19,6 +19,33 @@ import config
 # 注：已从 easyocr(torch) 替换为 rapidocr_onnxruntime，体积更小、打包友好、无 torch 依赖
 _reader = None
 
+# 当前选定的设备序列号；所有 adb 命令都带 -s 绑定它。
+# 不绑定时，只要电脑上同时连着两台设备（例如模拟器开了两个实例、或 MuMu+雷电同时开着），
+# adb 会直接报 "more than one device/emulator"，所有命令输出为空 → 脚本就会一直
+# 提示“读不到界面控件”。
+_DEVICE = None
+_LAST_ERR = ""
+
+# 这些是全局命令，不能带 -s
+_ADB_GLOBAL_CMDS = {"devices", "connect", "disconnect", "version", "start-server",
+                    "kill-server", "mdns", "pair", "help", "devices-l"}
+
+
+def select_device(serial):
+    """绑定要操作的设备（之后所有 adb 命令自动加 -s）"""
+    global _DEVICE
+    _DEVICE = serial or None
+    return _DEVICE
+
+
+def current_device():
+    return _DEVICE
+
+
+def last_adb_error():
+    """最近一次 adb 调用的错误信息（用于日志诊断）"""
+    return _LAST_ERR
+
 
 def adb_ready():
     """adb 是否真的能执行（换电脑后没装 adb / 路径不对时返回 False）"""
@@ -31,36 +58,89 @@ def adb_ready():
 
 
 def run_adb(*args, timeout=15):
-    """执行 adb 命令，返回 stdout 字符串"""
-    cmd = [config.ADB_PATH] + list(args)
+    """执行 adb 命令，返回 stdout 字符串（已绑定设备时自动带 -s）"""
+    global _LAST_ERR
+    cmd = [config.ADB_PATH]
+    if _DEVICE and args and args[0] not in _ADB_GLOBAL_CMDS:
+        cmd += ["-s", _DEVICE]
+    cmd += list(args)
     try:
         r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=timeout, encoding="utf-8", errors="replace")
-        return r.stdout
-    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        out = r.stdout or ""
+        err = (r.stderr or "").strip()
+        if r.returncode != 0 and not out.strip():
+            _LAST_ERR = err or out.strip()
+        elif err and any(k in err.lower() for k in ("error", "more than one", "failed to")):
+            _LAST_ERR = err
+        return out
+    except subprocess.TimeoutExpired:
+        _LAST_ERR = "adb 命令超时：" + " ".join(str(a) for a in args[:3])
+        return ""
+    except (FileNotFoundError, OSError) as e:
         # 找不到 adb.exe 时不要把 traceback 甩给用户，返回空让上层给中文提示
+        _LAST_ERR = str(e)
         return ""
 
 
 def get_devices():
-    """获取已连接设备列表"""
+    """获取已连接且状态正常的设备列表（只认 state=device）"""
     out = run_adb("devices")
     devices = []
     for line in out.strip().splitlines()[1:]:
-        if line.strip() and "device" in line:
-            devices.append(line.split()[0])
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            devices.append(parts[0])
     return devices
+
+
+def _foreground_pkg(serial):
+    """取某台设备当前前台应用的包名，失败返回空串"""
+    try:
+        r = subprocess.run([config.ADB_PATH, "-s", serial, "shell", "dumpsys", "window", "displays"],
+                           capture_output=True, text=True, timeout=8,
+                           encoding="utf-8", errors="replace")
+        txt = r.stdout or ""
+    except Exception:
+        return ""
+    m = re.findall(r"mControlTarget=Window\{\S+\s+\S+\s+([a-zA-Z0-9_.]+)/", txt)
+    if m:
+        return m[-1]
+    m = re.findall(r"mCurrentFocus=Window\{\S+\s+\S+\s+([a-zA-Z0-9_.]+)/", txt)
+    if m:
+        return m[-1]
+    for pkg in ("com.chaoxing.mobile",):
+        if pkg in txt:
+            return pkg
+    return ""
+
+
+def _pick_best_device(devices):
+    """多设备时优先选前台正在运行学习通的那台，其次保持已选定的那台"""
+    if not devices:
+        return None
+    if _DEVICE and _DEVICE in devices:
+        return _DEVICE
+    for d in devices:
+        try:
+            if "chaoxing" in _foreground_pkg(d):
+                return d
+        except Exception:
+            continue
+    return devices[0]
 
 
 def auto_connect_emulator():
     """
-    自动探测并连接安卓模拟器（也兼容已连手机）
+    自动探测并连接安卓模拟器（也兼容已连手机），并绑定选中的设备。
     返回设备序列号，或 None（都没找到）
     """
-    # 1. 先检查是否已有设备在线
+    # 1. 先检查是否已有设备在线（多台时挑学习通那台，并绑定 -s）
     devices = get_devices()
     if devices:
-        return devices[0]
+        ser = _pick_best_device(devices)
+        select_device(ser)
+        return ser
 
     # 2. 尝试连接常见模拟器 ADB 端口
     for addr, name in config.EMULATOR_PORTS:
@@ -68,8 +148,9 @@ def auto_connect_emulator():
         time.sleep(1.0)
         devices = get_devices()
         if devices:
-            print(f"  ✅ 已连接模拟器 {name} ({addr})")
-            return devices[0]
+            ser = _pick_best_device(devices)
+            print(f"  ✅ 已连接模拟器 {name} ({ser})")
+            return ser
 
     return None
 
@@ -120,7 +201,10 @@ def screenshot(path=None):
             os.remove(path)
         except OSError:
             pass
-    cmd = [config.ADB_PATH, "exec-out", "screencap", "-p"]
+    cmd = [config.ADB_PATH]
+    if _DEVICE:
+        cmd += ["-s", _DEVICE]
+    cmd += ["exec-out", "screencap", "-p"]
     for _ in range(3):
         try:
             r = subprocess.run(cmd, capture_output=True, timeout=20)
@@ -395,10 +479,19 @@ def ui_nodes(retries=2):
         if "dumped" not in (out or "").lower():
             time.sleep(0.8)
             continue
+        # 优先 pull 到本地；pull 失败（部分模拟器共享目录异常）直接用 exec-out cat 读出来
+        tree = None
         run_adb("pull", "/sdcard/ui_dump.xml", local, timeout=25)
         try:
             tree = ET.parse(local)
         except Exception:
+            xml_text = run_adb("exec-out", "cat", "/sdcard/ui_dump.xml", timeout=25)
+            if xml_text and "<hierarchy" in xml_text:
+                try:
+                    tree = ET.ElementTree(ET.fromstring(xml_text[xml_text.find("<"):]))
+                except Exception:
+                    tree = None
+        if tree is None:
             time.sleep(0.8)
             continue
         nodes = []
@@ -419,6 +512,8 @@ def ui_nodes(retries=2):
                 "clickable": n.get("clickable") == "true",
                 "selected": n.get("selected") == "true",
             })
+        global _LAST_ERR
+        _LAST_ERR = ""
         return nodes
     return []
 

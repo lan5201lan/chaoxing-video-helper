@@ -1557,15 +1557,16 @@ def main():
         log("   4) 或下载 Android platform-tools，把它的目录加进系统 PATH")
         sys.exit(2)
 
-    devices = adb.get_devices()
-    if not devices:
+    all_devices = adb.get_devices()
+    if not all_devices:
         log("未检测到设备，尝试连接模拟器...")
-        ser = adb.auto_connect_emulator()
-        if not ser:
-            log("❌ 没有可用设备，请连接手机并开启 USB 调试")
-            sys.exit(1)
-        devices = [ser]
-    log(f"✅ 设备: {devices[0]}")
+    ser = adb.auto_connect_emulator()
+    if not ser:
+        log("❌ 没有可用设备，请先启动模拟器（MuMu / 雷电）或连接手机并开启 USB 调试")
+        sys.exit(1)
+    if len(all_devices) > 1:
+        log(f"ℹ 检测到 {len(all_devices)} 台设备：{', '.join(all_devices)}，已选定 {ser}")
+    log(f"✅ 设备: {ser}")
     log(f"📐 分辨率: {adb.get_resolution()}")
 
     log("初始化 OCR（首次会下载模型）...")
@@ -1584,15 +1585,25 @@ def main():
     logged_out_warned = False
 
     chapter_count = 0
+    dump_fail = 0
 
     try:
         while True:
             nodes = adb.ui_nodes()
             if not nodes:
                 # 控件树读不到时绝不能当"不在列表页"去按返回，那会把 App 越退越远
-                log("⚠ 读不到界面控件（uiautomator dump 失败），稍等重试...")
+                dump_fail += 1
+                if dump_fail == 1 or dump_fail % 5 == 0:
+                    why = adb.last_adb_error()
+                    hint = f"（adb 返回：{why}）" if why else ""
+                    log(f"⚠ 读不到界面控件（uiautomator dump 失败），稍等重试...{hint}")
+                    if "more than one" in (why or "").lower():
+                        # 多设备时重新挑一次并绑定 -s
+                        adb.select_device(None)
+                        adb.auto_connect_emulator()
                 time.sleep(3)
                 continue
+            dump_fail = 0
             if not is_list_page(nodes):
                 why = looks_logged_out(nodes)
                 if why:
